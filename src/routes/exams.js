@@ -139,6 +139,14 @@ function normalizeExamName(name) {
   return String(name || "").trim().replace(/\s+\d{4}$/, "").replace(/\s+/g, " ");
 }
 
+function divisionFor(percentage, passed) {
+  if (!passed) return "";
+  if (percentage >= 60) return "First Division";
+  if (percentage >= 45) return "Second Division";
+  if (percentage >= 33) return "Third Division";
+  return "";
+}
+
 function examGroupKey(exam) {
   const classId = String(exam.class?._id || exam.class);
   if (exam.groupId) return `${classId}:group:${exam.groupId}`;
@@ -800,7 +808,9 @@ r.get("/results/consolidated", role("admin", "student"), async (req, res, next) 
         group.totalMarks = group.subjects.reduce((sum, subject) => sum + (subject.attendance === "absent" ? 0 : Number(subject.marks || 0)), 0);
         group.totalMaxMarks = group.subjects.reduce((sum, subject) => sum + subject.maxMarks, 0);
         group.percentage = group.totalMaxMarks ? group.totalMarks / group.totalMaxMarks * 100 : 0;
-        group.result = group.subjects.every((subject) => subject.attendance !== "absent" && subject.marks >= subject.passMarks) ? "Pass" : "Needs improvement";
+        const passed = group.subjects.every((subject) => subject.attendance !== "absent" && subject.marks >= subject.passMarks);
+        group.result = passed ? "Pass" : "Fail";
+        group.division = divisionFor(group.percentage, passed);
       } else group.studentCount = countByClass.get(String(group.class?._id || group.class)) || 0;
       return group;
     }).sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0));
@@ -871,6 +881,7 @@ r.get("/results/consolidated/students", role("admin"), async (req, res, next) =>
         const totalMarks = subjects.reduce((sum, subject) => sum + (subject.attendance === "absent" ? 0 : Number(subject.marks || 0)), 0);
         const totalMaxMarks = subjects.reduce((sum, subject) => sum + subject.maxMarks, 0);
         const passed = subjects.every((subject) => subject.attendance !== "absent" && subject.marks >= subject.passMarks);
+        const percentage = totalMaxMarks ? totalMarks / totalMaxMarks * 100 : 0;
         return {
           _id: group._id,
           name: group.name,
@@ -880,8 +891,9 @@ r.get("/results/consolidated/students", role("admin"), async (req, res, next) =>
           subjects,
           totalMarks,
           totalMaxMarks,
-          percentage: totalMaxMarks ? totalMarks / totalMaxMarks * 100 : 0,
-          result: passed ? "Pass" : "Needs improvement",
+          percentage,
+          result: passed ? "Pass" : "Fail",
+          division: divisionFor(percentage, passed),
         };
       }).filter(Boolean).sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0));
       return {
@@ -1008,15 +1020,16 @@ r.get("/results/consolidated/:examId/pdf", role("admin", "student"), async (req,
       });
       const summaryY = tableY + headerHeight + reportExams.length * rowHeight;
       const percentage = totalMax ? totalMarks / totalMax * 100 : 0;
+      const division = divisionFor(percentage, allPassed);
       const summaryLabelWidth = 163;
       const summaryValueWidth = width - 274 - summaryLabelWidth;
-      [["Total Marks", `${money(totalMarks)} / ${money(totalMax)}`], ["Percentage", `${percentage.toFixed(1)}%`], ["Result", allPassed ? "Pass" : "Needs improvement"]].forEach(([label, value], index) => {
+      [["Total Marks", `${money(totalMarks)} / ${money(totalMax)}`], ["Percentage", `${percentage.toFixed(1)}%`], ["Result", allPassed ? "Pass" : "Fail"], ["Division", division || "—"]].forEach(([label, value], index) => {
         const top = summaryY + index * 21;
         drawCell(x, top, 274, 21, "");
         drawCell(x + 274, top, summaryLabelWidth, 21, label, { bold: true, size: 9 });
         drawCell(x + 274 + summaryLabelWidth, top, summaryValueWidth, 21, value, { bold: true, size: 9, color: label === "Result" && !allPassed ? "#9f1239" : "#172033" });
       });
-      const signatureY = summaryY + 63 + 25;
+      const signatureY = summaryY + 84 + 25;
       doc.moveTo(x + 18, signatureY).lineTo(x + 178, signatureY).strokeColor("#333333").lineWidth(0.7).stroke();
       doc.moveTo(x + width - 178, signatureY).lineTo(x + width - 18, signatureY).strokeColor("#333333").lineWidth(0.7).stroke();
       doc.fillColor("#172033").font("Helvetica").fontSize(9).text("Teacher's Signature", x + 18, signatureY + 6, { width: 160, align: "center" });
