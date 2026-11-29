@@ -22,17 +22,42 @@ const SCHOOL_ADDRESS = "Jonki, Basua, Aurai, Muzaffarpur 843321";
 const SCHOOL_LOGO_PATH = new URL("../assets/schoolLogo.png", import.meta.url);
 
 const objectId = z.string().regex(/^[a-f\d]{24}$/i, "Invalid record id");
+const examTime = z.preprocess(
+  (value) => value === "" ? null : value,
+  z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/, "Use 24-hour HH:MM format").nullable().optional()
+);
 const examSchema = z.object({
   name: z.string().trim().min(1).max(120),
   term: z.string().trim().max(80).optional(),
   class: objectId,
   subject: objectId,
   date: z.coerce.date().optional(),
+  time: examTime,
   maxMarks: z.coerce.number().positive().max(10000),
   passMarks: z.coerce.number().nonnegative().max(10000),
 }).refine((value) => value.passMarks <= value.maxMarks, {
   path: ["passMarks"],
   message: "Passing marks cannot exceed maximum marks",
+});
+const groupedExamSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  term: z.string().trim().max(80).optional(),
+  class: objectId,
+  subjects: z.array(z.object({
+    subject: objectId,
+    date: z.preprocess((value) => value === "" || value == null ? null : value, z.coerce.date().nullable()),
+    time: examTime,
+    maxMarks: z.coerce.number().positive().max(10000),
+    passMarks: z.coerce.number().nonnegative().max(10000),
+  }).refine((value) => value.passMarks <= value.maxMarks, {
+    path: ["passMarks"],
+    message: "Passing marks cannot exceed maximum marks",
+  })).min(1).max(100),
+}).superRefine((value, context) => {
+  const subjectIds = value.subjects.map((subject) => subject.subject);
+  if (new Set(subjectIds).size !== subjectIds.length) {
+    context.addIssue({ code: "custom", path: ["subjects"], message: "Select each subject only once" });
+  }
 });
 const examQuerySchema = z.object({
   class: objectId.optional(),
@@ -45,6 +70,7 @@ const studentResultQuerySchema = z.object({
 });
 const admitCardScheduleSchema = z.object({
   date: z.preprocess((value) => value === "" || value == null ? null : value, z.coerce.date().nullable()),
+  time: examTime,
 });
 
 const marksSchema = z.object({
@@ -53,6 +79,13 @@ const marksSchema = z.object({
     marks: z.coerce.number().nonnegative().max(10000),
     attendance: z.enum(["present", "absent"]).default("present"),
   })).max(500),
+});
+const studentGroupMarksSchema = z.object({
+  subjects: z.array(z.object({
+    examId: objectId,
+    marks: z.preprocess((value) => value === "" ? Number.NaN : value, z.coerce.number().nonnegative().max(10000)),
+    attendance: z.enum(["present", "absent"]).default("present"),
+  })).min(1).max(100),
 });
 
 const examPopulation = [
@@ -79,7 +112,9 @@ async function findExamPage(filter, pagination) {
       .skip(pagination.skip).limit(pagination.limit),
     Exam.countDocuments(filter),
   ]);
-  const classIds = [...new Set(exams.map((exam) => String(exam.class?._id || exam.class)))];
+  const classIds = [...new Set(exams
+    .map((exam) => String(exam.class?._id || exam.class || ""))
+    .filter((id) => mongoose.isValidObjectId(id)))];
   const classCounts = classIds.length ? await Student.aggregate([
     { $match: { class: { $in: classIds.map((id) => new mongoose.Types.ObjectId(id)) } } },
     { $group: { _id: "$class", count: { $sum: 1 } } },
@@ -106,6 +141,7 @@ function normalizeExamName(name) {
 
 function examGroupKey(exam) {
   const classId = String(exam.class?._id || exam.class);
+  if (exam.groupId) return `${classId}:group:${exam.groupId}`;
   const normalizedName = normalizeExamName(exam.name).toLowerCase();
   const year = exam.date ? new Date(exam.date).getFullYear() : null;
   return `${classId}:${normalizedName}:${year || "undated"}`;
@@ -159,6 +195,9 @@ r.get("/:id/mark-sheet", role("admin", "teacher"), async (req, res, next) => {
 });
 
 function examGroupFilter(exam, status) {
+  if (exam.groupId) {
+    return { class: exam.class, groupId: exam.groupId, ...(status && { status }) };
+  }
   const normalizedName = normalizeExamName(exam.name);
   const escapedName = normalizedName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const examNamePattern = new RegExp(`^${escapedName}(?:\\s+\\d{4})?$`, "i");
@@ -169,6 +208,62 @@ function examGroupFilter(exam, status) {
   return { class: exam.class, name: examNamePattern, ...(status && { status }), $and: [dateFilter] };
 }
 
+async function findExamGroup(groupId) {
+  if (!mongoose.isValidObjectId(groupId)) return null;
+  const groupedExams = await Exam.find({ groupId }).populate(examPopulation).sort({ date: 1, _id: 1 });
+  if (groupedExams.length) return groupedExams;
+  const baseExam = await Exam.findById(groupId);
+  if (!baseExam) return null;
+  return Exam.find(examGroupFilter(baseExam)).populate(examPopulation).sort({ date: 1, _id: 1 });
+}
+
+async function teacherCanAccessExamGroup(userId, exams) {
+  const teacher = await Teacher.findOne({ user: userId }).select("classes subjects");
+  if (!teacher || !exams.length) return false;
+  return exams.every((exam) =>
+    teacher.classes.some((id) => String(id) === String(exam.class?._id || exam.class)) &&
+    teacher.subjects.some((id) => String(id) === String(exam.subject?._id || exam.subject)) &&
+    (!exam.subject?.class || String(exam.subject.class?._id || exam.subject.class) === String(exam.class?._id || exam.class))
+  );
+}
+
+function examGroupSummary(exams) {
+  if (!exams.length) return null;
+  const firstExam = exams[0];
+  const students = firstExam.students?.length ? firstExam.students : [];
+  const studentCount = students.length;
+  const markedCount = exams.reduce((total, exam) => total + new Set((exam.marks || []).map((mark) => String(mark.student?._id || mark.student))).size, 0);
+  const subjects = exams.map((exam) => ({
+    examId: exam._id,
+    name: exam.subject?.name || "Subject",
+    code: exam.subject?.code || "",
+    date: exam.date,
+    time: exam.time || "",
+    maxMarks: exam.maxMarks || 100,
+    passMarks: exam.passMarks ?? Math.ceil((exam.maxMarks || 100) * 0.33),
+    status: exam.status || "draft",
+    markedCount: new Set((exam.marks || []).map((mark) => String(mark.student?._id || mark.student))).size,
+  })).sort((a, b) => a.name.localeCompare(b.name) || new Date(a.date || 0) - new Date(b.date || 0));
+  const completeStudents = students.filter((studentId) =>
+    exams.every((exam) => (exam.marks || []).some((mark) => String(mark.student?._id || mark.student) === String(studentId)))
+  ).length;
+  const date = exams.map((exam) => exam.date).filter(Boolean).sort((a, b) => new Date(a) - new Date(b))[0] || null;
+  return {
+    _id: firstExam.groupId || firstExam._id,
+    name: normalizeExamName(firstExam.name),
+    term: exams.every((exam) => (exam.term || "").trim().toLowerCase() === (firstExam.term || "").trim().toLowerCase()) ? firstExam.term || "" : "",
+    year: date ? new Date(date).getFullYear() : null,
+    class: firstExam.class,
+    date,
+    subjects,
+    studentCount,
+    completeStudents,
+    totalMarks: studentCount * exams.length,
+    recordedMarks: markedCount,
+    status: exams.some((exam) => exam.status === "published") ? "published" : "draft",
+  };
+}
+
 function publishedExamGroupFilter(exam) {
   return examGroupFilter(exam, "published");
 }
@@ -176,6 +271,269 @@ function publishedExamGroupFilter(exam) {
 function isExamRosterMember(exam, studentId) {
   return !exam.students?.length || exam.students.some((id) => String(id?._id || id) === String(studentId));
 }
+
+r.get("/groups", role("admin", "teacher"), async (req, res, next) => {
+  try {
+    const parsedQuery = z.object({ class: objectId.optional() }).safeParse(req.query);
+    if (!parsedQuery.success) return res.status(400).json({ error: "Invalid exam group filters" });
+    const filter = {};
+    if (parsedQuery.data.class) filter.class = parsedQuery.data.class;
+    if (req.user.role === "teacher") {
+      const teacher = await Teacher.findOne({ user: req.user.id }).select("classes");
+      const classIds = teacher?.classes || [];
+      if (parsedQuery.data.class && !classIds.some((id) => String(id) === parsedQuery.data.class)) {
+        return res.status(403).json({ error: "You can only view exams for your assigned classes" });
+      }
+      filter.class = parsedQuery.data.class || { $in: classIds };
+    }
+
+    const exams = await Exam.find(filter)
+      .select("groupId name term class subject students date maxMarks passMarks status marks.student")
+      .populate("class", "name section")
+      .populate("subject", "name code class")
+      .sort({ date: -1, createdAt: -1, _id: -1 })
+      .lean();
+    const groups = new Map();
+    for (const exam of exams) {
+      const key = examGroupKey(exam);
+      const group = groups.get(key) || [];
+      group.push(exam);
+      groups.set(key, group);
+    }
+    let groupedExams = [...groups.values()];
+    if (req.user.role === "teacher") {
+      const access = await Promise.all(groupedExams.map(async (group) => ({
+        group,
+        allowed: await teacherCanAccessExamGroup(req.user.id, group),
+      })));
+      groupedExams = access.filter((item) => item.allowed).map((item) => item.group);
+    }
+    const summaries = groupedExams.map(examGroupSummary).filter(Boolean);
+
+    const classIds = [...new Set(summaries
+      .map((group) => String(group.class?._id || group.class || ""))
+      .filter((id) => mongoose.isValidObjectId(id)))];
+    const counts = classIds.length ? await Student.aggregate([
+      { $match: { class: { $in: classIds.map((id) => new mongoose.Types.ObjectId(id)) } } },
+      { $group: { _id: "$class", count: { $sum: 1 } } },
+    ]) : [];
+    const countByClass = new Map(counts.map((item) => [String(item._id), item.count]));
+    res.json(summaries.map((group) => {
+      const studentCount = group.studentCount || countByClass.get(String(group.class?._id || group.class)) || 0;
+      return { ...group, studentCount, totalMarks: studentCount * group.subjects.length };
+    }).sort((a, b) => new Date(b.date || 0) - new Date(a.date || 0)));
+  } catch (e) { next(e); }
+});
+
+r.post("/groups", role("admin", "teacher"), validate(groupedExamSchema), async (req, res, next) => {
+  try {
+    const { name, term, class: classId, subjects } = req.body;
+    const [schoolClass, selectedSubjects, students] = await Promise.all([
+      Class.findById(classId).select("_id"),
+      Subject.find({ _id: { $in: subjects.map((subject) => subject.subject) } }).select("_id class"),
+      Student.find({ class: classId }).select("_id"),
+    ]);
+    if (!schoolClass) return res.status(404).json({ error: "Class not found" });
+    if (!students.length) return res.status(400).json({ error: "This class has no enrolled students yet" });
+    const subjectById = new Map(selectedSubjects.map((subject) => [String(subject._id), subject]));
+    if (subjects.some((item) => {
+      const subject = subjectById.get(item.subject);
+      return !subject || String(subject.class || "") !== classId;
+    })) {
+      return res.status(400).json({ error: "Choose subjects created for this class" });
+    }
+    const groupId = new mongoose.Types.ObjectId().toString();
+    if (req.user.role === "teacher") {
+      const teacher = await Teacher.findOne({ user: req.user.id }).select("classes subjects");
+      if (
+        !teacher ||
+        !teacher.classes.some((id) => String(id) === classId) ||
+        subjects.some((item) => !teacher.subjects.some((id) => String(id) === item.subject))
+      ) {
+        return res.status(403).json({ error: "You can only create exams for your assigned classes and subjects" });
+      }
+    }
+
+    await Exam.insertMany(subjects.map((item) => ({
+      groupId,
+      name,
+      term,
+      class: classId,
+      subject: item.subject,
+      date: item.date,
+      maxMarks: item.maxMarks,
+      passMarks: item.passMarks,
+      time: item.time || undefined,
+      students: students.map((student) => student._id),
+      status: "draft",
+    })));
+    res.status(201).json({ _id: groupId, name, term: term || "", class: classId, subjects: subjects.length });
+  } catch (e) { next(e); }
+});
+
+r.get("/groups/:groupId/roster", role("admin", "teacher"), async (req, res, next) => {
+  try {
+    const group = await findExamGroup(req.params.groupId);
+    if (!group?.length) return res.status(404).json({ error: "Exam group not found" });
+    if (req.user.role === "teacher" && !(await teacherCanAccessExamGroup(req.user.id, group))) {
+      return res.status(403).json({ error: "You can only view marks for your assigned subjects" });
+    }
+    const rosterIds = group[0].students?.length
+      ? group[0].students
+      : await Student.find({ class: group[0].class?._id || group[0].class }).distinct("_id");
+    const students = await Student.find({ _id: { $in: rosterIds } })
+      .populate("user", "name")
+      .sort({ rollNo: 1, admissionNo: 1 })
+      .lean();
+    res.json(students.map((student) => ({
+      _id: student._id,
+      name: student.user?.name || "—",
+      admissionNo: student.admissionNo,
+      rollNo: student.rollNo,
+      completedSubjects: group.filter((exam) =>
+        (exam.marks || []).some((mark) => String(mark.student?._id || mark.student) === String(student._id))
+      ).length,
+      totalSubjects: group.length,
+    })));
+  } catch (e) { next(e); }
+});
+
+r.get("/groups/:groupId/students/:studentId/marks", role("admin", "teacher"), async (req, res, next) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.studentId)) return res.status(400).json({ error: "Invalid student id" });
+    const group = await findExamGroup(req.params.groupId);
+    if (!group?.length) return res.status(404).json({ error: "Exam group not found" });
+    if (req.user.role === "teacher" && !(await teacherCanAccessExamGroup(req.user.id, group))) {
+      return res.status(403).json({ error: "You can only view marks for your assigned subjects" });
+    }
+    const student = await Student.findById(req.params.studentId).populate("user", "name").lean();
+    if (!student || String(student.class) !== String(group[0].class?._id || group[0].class)) {
+      return res.status(404).json({ error: "Student is not enrolled in this exam class" });
+    }
+    if (group.some((exam) => exam.students?.length && !exam.students.some((id) => String(id?._id || id) === String(student._id)))) {
+      return res.status(400).json({ error: "This student is not on every subject roster in the exam group" });
+    }
+    res.json({
+      student: {
+        _id: student._id,
+        name: student.user?.name || "—",
+        admissionNo: student.admissionNo,
+        rollNo: student.rollNo,
+      },
+      status: group.some((exam) => exam.status === "published") ? "published" : "draft",
+      subjects: group.map((exam) => {
+        const mark = (exam.marks || []).find((item) => String(item.student?._id || item.student) === String(student._id));
+        return {
+          examId: exam._id,
+          name: exam.subject?.name || "Subject",
+          date: exam.date,
+          maxMarks: exam.maxMarks || 100,
+          passMarks: exam.passMarks ?? Math.ceil((exam.maxMarks || 100) * 0.33),
+          marks: mark?.marks ?? "",
+          attendance: mark?.attendance || "present",
+        };
+      }),
+    });
+  } catch (e) { next(e); }
+});
+
+r.put("/groups/:groupId/students/:studentId/marks", role("admin", "teacher"), validate(studentGroupMarksSchema), async (req, res, next) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.studentId)) return res.status(400).json({ error: "Invalid student id" });
+    const group = await findExamGroup(req.params.groupId);
+    if (!group?.length) return res.status(404).json({ error: "Exam group not found" });
+    if (req.user.role === "teacher" && !(await teacherCanAccessExamGroup(req.user.id, group))) {
+      return res.status(403).json({ error: "You can only record marks for your assigned subjects" });
+    }
+    if (group.some((exam) => exam.status === "published")) {
+      return res.status(409).json({ error: "Unpublish the exam group before changing marks" });
+    }
+    const student = await Student.findById(req.params.studentId).select("_id class");
+    if (!student || String(student.class) !== String(group[0].class?._id || group[0].class)) {
+      return res.status(404).json({ error: "Student is not enrolled in this exam class" });
+    }
+    if (group.some((exam) => exam.students?.length && !exam.students.some((id) => String(id?._id || id) === String(student._id)))) {
+      return res.status(400).json({ error: "This student is not on every subject roster in the exam group" });
+    }
+    const requestedIds = req.body.subjects.map((item) => item.examId);
+    const groupIds = group.map((exam) => String(exam._id));
+    if (new Set(requestedIds).size !== requestedIds.length || requestedIds.length !== group.length || groupIds.some((id) => !requestedIds.includes(id))) {
+      return res.status(400).json({ error: "Marks must include every subject in this exam group exactly once" });
+    }
+    const marksByExamId = new Map(req.body.subjects.map((item) => [item.examId, item]));
+    for (const exam of group) {
+      const mark = marksByExamId.get(String(exam._id));
+      if (mark.marks > (exam.maxMarks || 100)) {
+        return res.status(400).json({ error: `Marks for ${exam.subject?.name || "a subject"} cannot exceed ${exam.maxMarks}` });
+      }
+    }
+
+    await Promise.all(group.map(async (exam) => {
+      const mark = marksByExamId.get(String(exam._id));
+      exam.marks = (exam.marks || []).filter((item) => String(item.student?._id || item.student) !== String(student._id));
+      exam.marks.push({
+        student: student._id,
+        marks: mark.attendance === "absent" ? 0 : mark.marks,
+        maxMarks: exam.maxMarks || 100,
+        attendance: mark.attendance,
+      });
+      exam.status = "draft";
+      await exam.save();
+    }));
+    res.json({ ok: true, studentId: student._id, subjectsSaved: group.length });
+  } catch (e) { next(e); }
+});
+
+r.put("/groups/:groupId/publish", role("admin"), async (req, res, next) => {
+  try {
+    const group = await findExamGroup(req.params.groupId);
+    if (!group?.length) return res.status(404).json({ error: "Exam group not found" });
+    const rosterIds = group[0].students?.length
+      ? group[0].students.map((student) => String(student?._id || student))
+      : (await Student.find({ class: group[0].class?._id || group[0].class }).distinct("_id")).map(String);
+    if (!rosterIds.length) return res.status(400).json({ error: "This exam group has no enrolled students" });
+    for (const exam of group) {
+      const examRoster = exam.students?.length
+        ? new Set(exam.students.map((student) => String(student?._id || student)))
+        : new Set(rosterIds);
+      const recordedIds = new Set((exam.marks || []).map((mark) => String(mark.student?._id || mark.student)));
+      if (rosterIds.some((studentId) => !examRoster.has(studentId) || !recordedIds.has(studentId))) {
+        return res.status(400).json({ error: "Record marks or attendance for every student in every subject before declaring results" });
+      }
+    }
+    await Promise.all(group.map(async (exam) => {
+      exam.status = "published";
+      exam.publishedAt = new Date();
+      await exam.save();
+    }));
+    res.json({ ok: true, subjectsPublished: group.length });
+  } catch (e) { next(e); }
+});
+
+r.put("/groups/:groupId/unpublish", role("admin"), async (req, res, next) => {
+  try {
+    const group = await findExamGroup(req.params.groupId);
+    if (!group?.length) return res.status(404).json({ error: "Exam group not found" });
+    await Promise.all(group.map(async (exam) => {
+      exam.status = "draft";
+      exam.publishedAt = undefined;
+      await exam.save();
+    }));
+    res.json({ ok: true, subjectsUnpublished: group.length });
+  } catch (e) { next(e); }
+});
+
+r.delete("/groups/:groupId", role("admin"), async (req, res, next) => {
+  try {
+    const group = await findExamGroup(req.params.groupId);
+    if (!group?.length) return res.status(404).json({ error: "Exam group not found" });
+    if (group.some((exam) => exam.status === "published")) {
+      return res.status(409).json({ error: "Unpublish every subject in the exam group before deleting it" });
+    }
+    await Exam.deleteMany({ _id: { $in: group.map((exam) => exam._id) } });
+    res.json({ ok: true });
+  } catch (e) { next(e); }
+});
 
 r.get("/admit-cards", role("admin", "student"), async (req, res, next) => {
   try {
@@ -217,6 +575,7 @@ r.get("/admit-cards", role("admin", "student"), async (req, res, next) => {
         name: exam.subject?.name || "Subject",
         code: exam.subject?.code || "",
         date: exam.date,
+        time: exam.time || "",
         status: exam.status || "draft",
       });
       if (!group.date || (exam.date && new Date(exam.date) < new Date(group.date))) group.date = exam.date;
@@ -235,10 +594,12 @@ r.put("/:examId/admit-card-schedule", role("admin"), validate(admitCardScheduleS
     const exam = await Exam.findById(req.params.examId);
     if (!exam) return res.status(404).json({ error: "Exam not found" });
     exam.date = req.body.date;
+    if (Object.hasOwn(req.body, "time")) exam.time = req.body.time;
     await exam.save();
     res.json({
       _id: exam._id,
       date: exam.date,
+      time: exam.time || "",
     });
   } catch (e) { next(e); }
 });
@@ -251,7 +612,7 @@ r.get("/:examId/admit-cards/pdf", role("admin", "student"), async (req, res, nex
     let selectedStudent = null;
     if (req.user.role === "student") {
       selectedStudent = await Student.findOne({ user: req.user.id })
-        .populate("user", "name")
+        .populate("user", "name avatar")
         .populate("class", "name section");
       if (!selectedStudent || String(selectedStudent.class?._id) !== String(baseExam.class)) {
         return res.status(403).json({ error: "You can only download your own admit card" });
@@ -260,7 +621,7 @@ r.get("/:examId/admit-cards/pdf", role("admin", "student"), async (req, res, nex
       if (!req.query.studentId) return res.status(400).json({ error: "Select a student to issue an admit card" });
       if (!mongoose.isValidObjectId(req.query.studentId)) return res.status(400).json({ error: "Invalid student id" });
       selectedStudent = await Student.findById(req.query.studentId)
-        .populate("user", "name")
+        .populate("user", "name avatar")
         .populate("class", "name section");
       if (!selectedStudent || String(selectedStudent.class?._id) !== String(baseExam.class)) {
         return res.status(404).json({ error: "Student is not enrolled in this exam class" });
@@ -320,19 +681,40 @@ r.get("/:examId/admit-cards/pdf", role("admin", "student"), async (req, res, nex
         ["Roll No.", currentStudent.rollNo || "—"],
         ["Father / Guardian", currentStudent.fatherName || currentStudent.guardian?.name || "—"],
       ];
-      const infoColumns = [104, width - 104];
+      const photoWidth = 130;
+      const infoWidth = width - photoWidth;
+      const infoColumns = [104, infoWidth - 104];
       infoRows.forEach(([label, value], index) => {
         const rowY = infoY + index * 24;
         drawCell(x, rowY, infoColumns[0], 24, label, { bold: true });
         drawCell(x + infoColumns[0], rowY, infoColumns[1], 24, value);
       });
+      const photoX = x + infoWidth;
+      const photoHeight = infoRows.length * 24;
+      doc.save().lineWidth(0.6).strokeColor("#333333").rect(photoX, infoY, photoWidth, photoHeight).stroke().restore();
+      let photoIncluded = false;
+      if (currentStudent.user?.avatar) {
+        try {
+          const photo = await downloadPrivateObject(currentStudent.user.avatar);
+          if (["image/png", "image/jpeg"].includes(photo.contentType)) {
+            doc.image(photo.buffer, photoX + 4, infoY + 4, { fit: [photoWidth - 8, photoHeight - 8], align: "center", valign: "center" });
+            photoIncluded = true;
+          }
+        } catch (error) {
+          console.warn("Could not load a student photo for the admit card.", error.message);
+        }
+      }
+      if (!photoIncluded) {
+        doc.fillColor("#64748b").font("Helvetica").fontSize(8)
+          .text(currentStudent.user?.avatar ? "Photo unavailable" : "Student Photo", photoX + 4, infoY + 51, { width: photoWidth - 8, align: "center" });
+      }
 
       const tableY = infoY + infoRows.length * 24 + 20;
       const headerHeight = 24;
       const rowHeight = Math.min(28, 330 / Math.max(studentExams.length, 1));
-      const columns = [275, 105, width - 380];
+      const columns = [205, 85, 125, width - 415];
       let columnX = x;
-      ["Subject", "Subject Code", "Exam Date"].forEach((label, index) => {
+      ["Subject", "Subject Code", "Exam Date", "Exam Time"].forEach((label, index) => {
         drawCell(columnX, tableY, columns[index], headerHeight, label, { bold: true, align: "center" });
         columnX += columns[index];
       });
@@ -341,6 +723,7 @@ r.get("/:examId/admit-cards/pdf", role("admin", "student"), async (req, res, nex
           exam.subject?.name || "Subject",
           exam.subject?.code || "—",
           exam.date ? new Date(exam.date).toLocaleDateString("en-IN") : "To be announced",
+          exam.time || "To be announced",
         ];
         let cellX = x;
         values.forEach((value, column) => {
@@ -403,7 +786,9 @@ r.get("/results/consolidated", role("admin", "student"), async (req, res, next) 
       groups.set(key, group);
     }
     const result = [...groups.values()];
-    const classIds = [...new Set(result.map((group) => String(group.class?._id || group.class)))];
+    const classIds = [...new Set(result
+      .map((group) => String(group.class?._id || group.class || ""))
+      .filter((id) => mongoose.isValidObjectId(id)))];
     const rosterCounts = req.user.role === "admin" && classIds.length ? await Student.aggregate([
       { $match: { class: { $in: classIds.map((id) => new mongoose.Types.ObjectId(id)) } } },
       { $group: { _id: "$class", count: { $sum: 1 } } },
@@ -448,7 +833,9 @@ r.get("/results/consolidated/students", role("admin"), async (req, res, next) =>
       setPaginationHeaders(res, { ...pagination, total: 0 });
       return res.json([]);
     }
-    const classIds = [...new Set(students.map((student) => String(student.class?._id)).filter(Boolean))];
+    const classIds = [...new Set(students
+      .map((student) => String(student.class?._id || ""))
+      .filter((id) => mongoose.isValidObjectId(id)))];
     const exams = await Exam.find({ status: "published", class: { $in: classIds } })
       .populate("class", "name section").populate("subject", "name code").sort({ date: -1, _id: -1 }).lean();
     const groupsByClass = new Map();

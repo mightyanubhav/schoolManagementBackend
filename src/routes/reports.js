@@ -13,7 +13,7 @@ const r = Router();
 r.use(auth());
 
 const SCHOOL_NAME = "Baal Niketan School";
-const SCHOOL_ADDRESS = "Jonhi, Basua, Aurai";
+const SCHOOL_ADDRESS = "Jonki, Basua, Aurai";
 
 r.get("/student/:id/pdf", role("admin"), reportRateLimit, async (req, res, next) => {
   try {
