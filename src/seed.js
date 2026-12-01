@@ -9,6 +9,7 @@ import Exam from "./models/Exam.js";
 import Fee from "./models/Fee.js";
 import FeePayment from "./models/FeePayment.js";
 import FeeStructure from "./models/FeeStructure.js";
+import MiscFee from "./models/MiscFee.js";
 import Salary from "./models/Salary.js";
 import Student from "./models/Student.js";
 import Subject from "./models/Subject.js";
@@ -342,6 +343,7 @@ async function removePreviousDemoSeed() {
     Fee.deleteMany({ student: { $in: studentIds } }),
     FeeStructure.deleteMany({ student: { $in: studentIds } }),
     FeePayment.deleteMany({ student: { $in: studentIds } }),
+    MiscFee.deleteMany({ student: { $in: studentIds } }),
     Salary.deleteMany({ teacher: { $in: teacherIds } }),
     Timetable.deleteMany({ class: { $in: classIds } }),
     Exam.deleteMany({ $or: [{ class: { $in: classIds } }, { subject: { $in: subjectIds } }] }),

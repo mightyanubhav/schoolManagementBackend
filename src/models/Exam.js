@@ -16,7 +16,9 @@ const examSchema = new mongoose.Schema(
     subject: { type: mongoose.Schema.Types.ObjectId, ref: "Subject", required: true },
     students: [{ type: mongoose.Schema.Types.ObjectId, ref: "Student" }],
     date: Date,
-    time: { type: String, match: [/^(?:[01]\d|2[0-3]):[0-5]\d$/, "Exam time must use HH:MM format"] },
+    // Start time of the exam (stored as 24-hour HH:MM, displayed in 12-hour format).
+    time: { type: String, match: [/^(?:[01]\d|2[0-3]):[0-5]\d$/, "Exam start time must use HH:MM format"] },
+    endTime: { type: String, match: [/^(?:[01]\d|2[0-3]):[0-5]\d$/, "Exam end time must use HH:MM format"] },
     maxMarks: { type: Number, required: true, min: 0, default: 100 },
     passMarks: { type: Number, required: true, min: 0, default: 33 },
     marks: [markSchema],

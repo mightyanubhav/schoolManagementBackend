@@ -3,7 +3,9 @@ import mongoose from "mongoose";
 const feePaymentSchema = new mongoose.Schema(
   {
     student: { type: mongoose.Schema.Types.ObjectId, ref: "Student", required: true },
-    type: { type: String, enum: ["one-time", "monthly"], required: true },
+    type: { type: String, enum: ["one-time", "monthly", "misc"], required: true },
+    // Set for type "misc": the miscellaneous charge this payment settles.
+    miscFee: { type: mongoose.Schema.Types.ObjectId, ref: "MiscFee", index: true },
     month: { type: Number, min: 1, max: 12 },
     year: { type: Number, min: 2000, max: 2100 },
     totalFee: { type: Number, required: true, min: 0, max: 1_000_000_000 },

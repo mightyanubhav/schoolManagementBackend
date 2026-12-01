@@ -4,6 +4,7 @@ import { z } from "zod";
 import Fee from "../models/Fee.js";
 import FeeStructure from "../models/FeeStructure.js";
 import FeePayment from "../models/FeePayment.js";
+import MiscFee, { MISC_FEE_CATEGORIES } from "../models/MiscFee.js";
 import Student from "../models/Student.js";
 import User from "../models/User.js";
 import { auth, role } from "../middleware/auth.js";
@@ -52,9 +53,11 @@ const structureSchema = z.object({
   monthlyFee: z.coerce.number().nonnegative().max(1_000_000_000).default(0),
 });
 
+const objectIdString = z.string().regex(/^[a-f\d]{24}$/i, "Invalid record id");
 const paymentSchema = z.object({
   student: z.string().regex(/^[a-f\d]{24}$/i, "Invalid student"),
-  type: z.enum(["one-time", "monthly"]),
+  type: z.enum(["one-time", "monthly", "misc"]),
+  miscFee: objectIdString.optional(),
   month: z.coerce.number().int().min(1).max(12).optional(),
   year: z.coerce.number().int().min(2000).max(2100).optional(),
   paidAmount: z.coerce.number().positive().max(1_000_000_000),
@@ -63,7 +66,27 @@ const paymentSchema = z.object({
   if (value.type === "monthly" && (value.month == null || value.year == null)) {
     ctx.addIssue({ code: "custom", path: ["month"], message: "Month and year are required for monthly payments" });
   }
+  if (value.type === "misc" && !value.miscFee) {
+    ctx.addIssue({ code: "custom", path: ["miscFee"], message: "Select the miscellaneous charge being paid" });
+  }
 });
+const optionalDate = z.preprocess((value) => value === "" || value == null ? undefined : value, z.coerce.date().optional());
+const miscFeeFields = {
+  category: z.enum(MISC_FEE_CATEGORIES).default("other"),
+  title: z.string().trim().min(1, "Enter what the charge is for").max(120),
+  quantity: z.coerce.number().int().min(1).max(1000).default(1),
+  unitPrice: z.coerce.number().positive("Amount must be greater than zero").max(1_000_000_000),
+  chargedOn: optionalDate,
+  dueDate: optionalDate,
+  remarks: z.string().trim().max(500).optional(),
+};
+const createMiscFeeSchema = z.object({
+  student: objectIdString,
+  ...miscFeeFields,
+  // Optional amount collected at the counter when the charge is added (e.g. uniform paid on the spot).
+  collectNow: z.preprocess((value) => value === "" || value == null ? 0 : value, z.coerce.number().nonnegative().max(1_000_000_000)),
+});
+const updateMiscFeeSchema = z.object(miscFeeFields);
 const feeReportQuerySchema = z.object({
   year: z.coerce.number().int().min(2000).max(2100).optional(),
   month: z.coerce.number().int().min(1).max(12).optional(),
@@ -84,6 +107,52 @@ function sumItems(items) {
 
 function recurringSchoolFee(structure) {
   return structure?.schoolFee || structure?.monthlyFee || 0;
+}
+
+function newReceiptNo() {
+  return `F-${Date.now()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`;
+}
+
+function roundMoney(value) {
+  return Math.round(Number(value || 0) * 100) / 100;
+}
+
+const miscCategoryLabels = {
+  uniform: "Uniform", books: "Books", stationery: "Stationery", shoes: "Shoes / Socks", trip: "Trip / Picnic",
+  event: "Event / Function", exam: "Exam / Board", transport: "Transport", fine: "Fine / Penalty", other: "Other",
+};
+
+function miscFeeLabel(fee) {
+  const quantity = fee.quantity > 1 ? ` × ${fee.quantity}` : "";
+  return `${fee.title}${quantity}`;
+}
+
+// Loads miscellaneous charges with how much has been paid against each one.
+async function miscFeesWithBalance(filter) {
+  const fees = await MiscFee.find(filter).sort({ chargedOn: -1, _id: -1 }).lean();
+  if (!fees.length) return [];
+  const paid = await FeePayment.aggregate([
+    { $match: { type: "misc", miscFee: { $in: fees.map((fee) => fee._id) } } },
+    { $group: { _id: "$miscFee", paidAmount: { $sum: "$paidAmount" }, lastPaidAt: { $max: "$paidAt" } } },
+  ]);
+  const paidById = new Map(paid.map((item) => [String(item._id), item]));
+  return fees.map((fee) => {
+    const payment = paidById.get(String(fee._id));
+    const paidAmount = payment?.paidAmount || 0;
+    return {
+      ...fee,
+      categoryLabel: miscCategoryLabels[fee.category] || "Other",
+      paidAmount,
+      dueAmount: Math.max(0, roundMoney(fee.amount - paidAmount)),
+      lastPaidAt: payment?.lastPaidAt || null,
+    };
+  });
+}
+
+function miscSummary(fees) {
+  const total = fees.reduce((sum, fee) => sum + fee.amount, 0);
+  const paid = fees.reduce((sum, fee) => sum + fee.paidAmount, 0);
+  return { total, paid, due: fees.reduce((sum, fee) => sum + fee.dueAmount, 0), count: fees.length };
 }
 
 function obligationItems(structure) {
@@ -116,6 +185,8 @@ r.get("/me", role("student"), async (req, res, next) => {
       FeePayment.countDocuments({ student: student._id }),
       Fee.find({ student: student._id }).sort({ dueDate: 1, createdAt: -1 }).lean(),
     ]);
+    const miscFees = await miscFeesWithBalance({ student: student._id });
+    const misc = miscSummary(miscFees);
     const oneTimePaid = paymentTotals.find((item) => item._id.type === "one-time")?.paidAmount || 0;
     const monthlyPayments = paymentTotals.filter((item) => item._id.type === "monthly");
     const monthlyPaymentsByPeriod = new Map(monthlyPayments.map((item) => [
@@ -161,10 +232,12 @@ r.get("/me", role("student"), async (req, res, next) => {
         monthlyFee,
       } : null,
       monthlyDues,
+      miscFees,
+      miscSummary: misc,
       totals: {
-        total: oneTimeTotal + monthlyFee * monthlyDues.length,
-        paid: oneTimePaid + monthlyDues.reduce((total, item) => total + item.paidAmount, 0),
-        due: Math.max(0, oneTimeTotal - oneTimePaid) + monthlyDues.reduce((total, item) => total + item.dueAmount, 0),
+        total: oneTimeTotal + monthlyFee * monthlyDues.length + misc.total,
+        paid: oneTimePaid + monthlyDues.reduce((total, item) => total + item.paidAmount, 0) + misc.paid,
+        due: Math.max(0, oneTimeTotal - oneTimePaid) + monthlyDues.reduce((total, item) => total + item.dueAmount, 0) + misc.due,
       },
       payments,
       paymentSummary: {
@@ -233,12 +306,15 @@ r.get("/management/:studentId", role("admin"), async (req, res, next) => {
     ]);
     const items = structure ? obligationItems(structure) : [];
     const monthlyPayments = paymentTotals.filter((item) => item._id.type === "monthly");
+    const miscFees = await miscFeesWithBalance({ student: student._id });
     setPaginationHeaders(res, { ...pagination, total: paymentCount });
     res.json({
       student,
       structure,
       items,
       oneTimeTotal: sumItems(items),
+      miscFees,
+      miscSummary: miscSummary(miscFees),
       payments,
       paymentSummary: {
         oneTimePaid: paymentTotals.find((item) => item._id.type === "one-time")?.paidAmount || 0,
@@ -285,19 +361,30 @@ r.post("/payments", role("admin"), validate(paymentSchema), async (req, res, nex
       FeeStructure.findOne({ student: studentId }),
     ]);
     if (!student) return res.status(404).json({ error: "Student not found" });
-    if (!structure) return res.status(400).json({ error: "Save a fee structure for this student first" });
 
-    const items = type === "one-time"
-      ? obligationItems(structure)
-      : [{ name: `School Fee - ${monthNames[month - 1]} ${year}`, amount: recurringSchoolFee(structure) }];
-    const totalFee = type === "one-time" ? sumItems(items) : recurringSchoolFee(structure);
+    let items;
+    let totalFee;
+    let miscFee = null;
+    if (type === "misc") {
+      miscFee = await MiscFee.findOne({ _id: req.body.miscFee, student: studentId });
+      if (!miscFee) return res.status(404).json({ error: "Miscellaneous charge not found for this student" });
+      items = [{ name: miscFeeLabel(miscFee), amount: miscFee.amount }];
+      totalFee = miscFee.amount;
+    } else {
+      if (!structure) return res.status(400).json({ error: "Save a fee structure for this student first" });
+      items = type === "one-time"
+        ? obligationItems(structure)
+        : [{ name: `School Fee - ${monthNames[month - 1]} ${year}`, amount: recurringSchoolFee(structure) }];
+      totalFee = type === "one-time" ? sumItems(items) : recurringSchoolFee(structure);
+    }
     if (!totalFee) return res.status(400).json({ error: "The fee amount must be greater than zero" });
 
     const paymentFilter = { student: studentId, type };
     if (type === "monthly") Object.assign(paymentFilter, { month, year });
+    if (type === "misc") paymentFilter.miscFee = miscFee._id;
     const existingPayments = await FeePayment.find(paymentFilter).select("paidAmount");
     const totalPaid = existingPayments.reduce((total, payment) => total + payment.paidAmount, 0);
-    const dueAmount = Math.max(0, totalFee - totalPaid);
+    const dueAmount = Math.max(0, roundMoney(totalFee - totalPaid));
     if (paidAmount > dueAmount) {
       return res.status(400).json({ error: `Payment exceeds the remaining Baalance of ₹${dueAmount}` });
     }
@@ -306,15 +393,90 @@ r.post("/payments", role("admin"), validate(paymentSchema), async (req, res, nex
       student: studentId,
       type,
       ...(type === "monthly" && { month, year }),
+      ...(miscFee && { miscFee: miscFee._id }),
       totalFee,
       paidAmount,
-      dueAmount: dueAmount - paidAmount,
+      dueAmount: roundMoney(dueAmount - paidAmount),
       items,
-      receiptNo: `F-${Date.now()}-${Math.random().toString(36).slice(2, 7).toUpperCase()}`,
+      receiptNo: newReceiptNo(),
       receivedBy: req.user.id,
       remarks,
     });
     res.status(201).json(payment);
+  } catch (e) { next(e); }
+});
+
+r.get("/misc/:studentId", role("admin"), async (req, res, next) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.studentId)) return res.status(400).json({ error: "Invalid student id" });
+    const miscFees = await miscFeesWithBalance({ student: req.params.studentId });
+    res.json({ miscFees, summary: miscSummary(miscFees) });
+  } catch (e) { next(e); }
+});
+
+r.post("/misc", role("admin"), validate(createMiscFeeSchema), async (req, res, next) => {
+  try {
+    const { student: studentId, collectNow, ...fields } = req.body;
+    const student = await Student.findById(studentId).select("_id");
+    if (!student) return res.status(404).json({ error: "Student not found" });
+    const amount = roundMoney(fields.quantity * fields.unitPrice);
+    if (collectNow > amount) return res.status(400).json({ error: `Amount collected cannot exceed the charge of ₹${amount}` });
+    const miscFee = await MiscFee.create({
+      ...fields,
+      student: studentId,
+      amount,
+      chargedOn: fields.chargedOn || new Date(),
+      createdBy: req.user.id,
+    });
+    let payment = null;
+    if (collectNow > 0) {
+      payment = await FeePayment.create({
+        student: studentId,
+        type: "misc",
+        miscFee: miscFee._id,
+        totalFee: amount,
+        paidAmount: collectNow,
+        dueAmount: roundMoney(amount - collectNow),
+        items: [{ name: miscFeeLabel(miscFee), amount }],
+        receiptNo: newReceiptNo(),
+        receivedBy: req.user.id,
+        remarks: fields.remarks,
+      });
+    }
+    res.status(201).json({ miscFee, payment });
+  } catch (e) { next(e); }
+});
+
+r.put("/misc/:id", role("admin"), validate(updateMiscFeeSchema), async (req, res, next) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ error: "Invalid charge id" });
+    const miscFee = await MiscFee.findById(req.params.id);
+    if (!miscFee) return res.status(404).json({ error: "Miscellaneous charge not found" });
+    const amount = roundMoney(req.body.quantity * req.body.unitPrice);
+    const [paid] = await FeePayment.aggregate([
+      { $match: { type: "misc", miscFee: miscFee._id } },
+      { $group: { _id: null, paidAmount: { $sum: "$paidAmount" } } },
+    ]);
+    if (amount < (paid?.paidAmount || 0)) {
+      return res.status(400).json({ error: `The charge cannot be less than the ₹${paid.paidAmount} already collected` });
+    }
+    Object.assign(miscFee, req.body, { amount, chargedOn: req.body.chargedOn || miscFee.chargedOn });
+    if (!req.body.dueDate) miscFee.dueDate = undefined;
+    await miscFee.save();
+    res.json(miscFee);
+  } catch (e) { next(e); }
+});
+
+r.delete("/misc/:id", role("admin"), async (req, res, next) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(400).json({ error: "Invalid charge id" });
+    const miscFee = await MiscFee.findById(req.params.id);
+    if (!miscFee) return res.status(404).json({ error: "Miscellaneous charge not found" });
+    if (await FeePayment.exists({ type: "misc", miscFee: miscFee._id })) {
+      return res.status(409).json({ error: "Payments are already recorded against this charge, so it cannot be deleted" });
+    }
+    await miscFee.deleteOne();
+    res.json({ ok: true });
   } catch (e) { next(e); }
 });
 
@@ -337,7 +499,21 @@ r.get("/report", role("admin"), reportRateLimit, async (req, res, next) => {
     const structures = await FeeStructure.find().lean();
     const structureMap = new Map(structures.map((item) => [String(item.student), item]));
     const studentIds = students.map((student) => student._id);
-    const payments = await FeePayment.find({ student: { $in: studentIds } }).lean();
+    const payments = await FeePayment.find({ student: { $in: studentIds }, type: { $ne: "misc" } }).lean();
+    const sessionStart = new Date(academicYear, 3, 1);
+    const sessionEnd = new Date(academicYear + 1, 3, 1);
+    const miscFees = await miscFeesWithBalance({
+      student: { $in: studentIds },
+      chargedOn: { $gte: sessionStart, $lt: sessionEnd },
+    });
+    const miscByStudent = new Map();
+    for (const fee of miscFees) {
+      const chargedOn = new Date(fee.chargedOn);
+      if (selectedMonth && chargedOn.getMonth() + 1 !== selectedMonth) continue;
+      const list = miscByStudent.get(String(fee.student)) || [];
+      list.push(fee);
+      miscByStudent.set(String(fee.student), list);
+    }
     const paymentStats = new Map();
     for (const payment of payments) {
       const key = `${payment.student}:${payment.type}:${payment.month || ""}:${payment.year || ""}`;
@@ -349,6 +525,20 @@ r.get("/report", role("admin"), reportRateLimit, async (req, res, next) => {
     const rows = [];
 
     for (const student of students) {
+      for (const fee of miscByStudent.get(String(student._id)) || []) {
+        const chargedOn = new Date(fee.chargedOn);
+        rows.push({
+          student,
+          type: "misc",
+          title: miscFeeLabel(fee),
+          month: chargedOn.getMonth() + 1,
+          year: chargedOn.getFullYear(),
+          totalFee: fee.amount,
+          paidAmount: fee.paidAmount,
+          dueAmount: fee.dueAmount,
+          date: fee.lastPaidAt,
+        });
+      }
       const structure = structureMap.get(String(student._id));
       if (!structure) continue;
       const oneTime = paymentStats.get(`${student._id}:one-time::`);
