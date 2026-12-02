@@ -589,6 +589,15 @@ r.get("/report", role("admin"), reportRateLimit, async (req, res, next) => {
         paidAmount: totals.paidAmount + row.paidAmount,
         dueAmount: totals.dueAmount + row.dueAmount,
       }), { totalFee: 0, paidAmount: 0, dueAmount: 0 }),
+      // Pending amount already owed today (excludes monthly fees for months that have not started yet).
+      dueToDate: roundMoney(filteredRows.reduce((total, row) => {
+        if (row.type === "monthly") {
+          const now = new Date();
+          const isFuture = row.year > now.getFullYear() || (row.year === now.getFullYear() && row.month > now.getMonth() + 1);
+          if (isFuture) return total;
+        }
+        return total + row.dueAmount;
+      }, 0)),
       months: monthNames,
     });
   } catch (e) { next(e); }
