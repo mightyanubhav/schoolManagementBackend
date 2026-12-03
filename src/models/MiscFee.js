@@ -1,6 +1,6 @@
 import mongoose from "mongoose";
 
-export const MISC_FEE_CATEGORIES = ["uniform", "books", "stationery", "shoes", "trip", "event", "exam", "transport", "fine", "other"];
+export const MISC_FEE_CATEGORIES = ["uniform", "tie", "belt", "idCard", "schoolDiary", "books", "stationery", "shoes", "trip", "event", "exam", "transport", "fine", "other"];
 
 // A one-off charge added to a student's account during the session, outside the
 // fixed fee structure (e.g. a uniform bought in September). Paid via FeePayment type "misc".

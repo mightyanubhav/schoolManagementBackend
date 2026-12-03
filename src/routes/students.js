@@ -15,6 +15,7 @@ import { validate } from "../middleware/validate.js";
 import { createPrivateDownloadUrl, deletePrivateObject, downloadPrivateObject, uploadPrivateObject } from "../utils/cloudflareStorage.js";
 import { parsePagination, setPaginationHeaders } from "../utils/pagination.js";
 import { passwordSchema } from "../utils/passwordValidation.js";
+import { formatDate } from "../utils/date.js";
 
 const r = Router();
 r.use(auth());
@@ -31,6 +32,8 @@ const studentFields = {
   rollNo: optionalText(20),
   fatherName: optionalText(100),
   motherName: optionalText(100),
+  fatherPhone: z.string().trim().regex(/^\d{10}$/, "Father's mobile number must be 10 digits").optional().or(z.literal("")),
+  motherPhone: z.string().trim().regex(/^\d{10}$/, "Mother's mobile number must be 10 digits").optional().or(z.literal("")),
   caste: optionalText(80),
   aadhaarNumber: z.string().regex(/^\d{12}$/).optional().or(z.literal("")),
   dob: optionalDate,
@@ -129,8 +132,8 @@ r.get("/", role("admin", "teacher"), async (req, res, next) => {
       ];
     }
     const fields = req.user.role === "teacher"
-      ? "user class admissionNo rollNo section fatherName motherName gender"
-      : "user class admissionNo rollNo section fatherName motherName gender caste dob aadhaarNumber address admissionDate documents";
+      ? "user class admissionNo rollNo section fatherName motherName fatherPhone motherPhone gender"
+      : "user class admissionNo rollNo section fatherName motherName fatherPhone motherPhone gender caste dob aadhaarNumber address admissionDate documents";
     let [list, total] = await Promise.all([
       Student.find(filter).select(fields).populate("user", "name avatar").populate("class", "name section")
         .sort({ admissionNo: 1, _id: 1 }).skip(pagination.skip).limit(pagination.limit),
@@ -164,7 +167,7 @@ r.get("/:id/admission.pdf", role("admin"), async (req, res, next) => {
         .populate("user", "name email phone avatar")
         .populate("class", "name section room"),
       FeeStructure.findOne({ student: req.params.id }).lean(),
-      FeePayment.find({ student: req.params.id, type: "one-time" }).sort({ paidAt: 1, _id: 1 }).lean(),
+      FeePayment.find({ student: req.params.id, type: { $in: ["one-time", "monthly"] } }).sort({ paidAt: 1, _id: 1 }).lean(),
       readFile(SCHOOL_LOGO_PATH),
     ]);
     if (!student) return res.status(404).json({ error: "Student not found" });
@@ -181,14 +184,25 @@ r.get("/:id/admission.pdf", role("admin"), async (req, res, next) => {
       ["books", "Books", false], ["dressFee", "Dress Fee", false],
     ].map(([key, label, monthly]) => ({ label, amount: Number(structure?.[key] || (key === "schoolFee" ? structure?.monthlyFee : 0) || 0), monthly }));
     const oneTimeTotal = feeHeads.filter((item) => !item.monthly).reduce((total, item) => total + item.amount, 0);
-    const oneTimePaid = payments.reduce((total, payment) => total + payment.paidAmount, 0);
-    const due = Math.max(0, oneTimeTotal - oneTimePaid);
+    // At admission the first month's school fee is charged together with the one-time heads.
+    const admissionMonthDate = new Date(student.admissionDate || student.createdAt || Date.now());
+    const admissionMonth = admissionMonthDate.getMonth() + 1;
+    const admissionYear = admissionMonthDate.getFullYear();
+    const firstMonthFee = feeHeads.find((item) => item.monthly)?.amount || 0;
+    const oneTimePayments = payments.filter((payment) => payment.type === "one-time");
+    const oneTimePaid = oneTimePayments.reduce((total, payment) => total + payment.paidAmount, 0);
+    const firstMonthPaid = Math.min(firstMonthFee, payments
+      .filter((payment) => payment.type === "monthly" && payment.month === admissionMonth && payment.year === admissionYear)
+      .reduce((total, payment) => total + payment.paidAmount, 0));
+    const admissionTotal = oneTimeTotal + firstMonthFee;
+    const admissionPaid = oneTimePaid + firstMonthPaid;
+    const due = Math.max(0, admissionTotal - admissionPaid);
     const formatMoney = (amount) => `Rs. ${Number(amount || 0).toLocaleString("en-IN", { maximumFractionDigits: 2 })}`;
-    const formatDate = (date) => date ? new Date(date).toLocaleDateString("en-IN") : "—";
     const now = new Date();
     const sessionStart = now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1;
     const session = `${sessionStart}-${sessionStart + 1}`;
-    const lastPayment = payments.at(-1);
+    const lastPayment = oneTimePayments.at(-1);
+    const monthLabel = new Date(admissionYear, admissionMonth - 1, 1).toLocaleString("en-IN", { month: "short" });
 
     res.setHeader("Content-Type", "application/pdf");
     const fileId = String(student.admissionNo).replace(/[^a-z\d_-]/gi, "_");
@@ -219,14 +233,16 @@ r.get("/:id/admission.pdf", role("admin"), async (req, res, next) => {
     const rowHeight = 24;
     const valueFor = (value) => value || "________________________";
     cell(x, y, leftWidth, rowHeight, "Student's Name :", valueFor(student.user?.name));
-    cell(x, y + rowHeight, leftWidth, rowHeight, "Father's Name :", valueFor(student.fatherName || student.guardian?.name));
-    cell(x, y + rowHeight * 2, leftWidth, rowHeight, "Mother's Name :", valueFor(student.motherName));
+    cell(x, y + rowHeight, 270, rowHeight, "Father's Name :", valueFor(student.fatherName || student.guardian?.name));
+    cell(x + 270, y + rowHeight, leftWidth - 270, rowHeight, "Mob.: ", valueFor(student.fatherPhone));
+    cell(x, y + rowHeight * 2, 270, rowHeight, "Mother's Name :", valueFor(student.motherName));
+    cell(x + 270, y + rowHeight * 2, leftWidth - 270, rowHeight, "Mob.: ", valueFor(student.motherPhone));
     cell(x, y + rowHeight * 3, 214, rowHeight, "Class: ", valueFor(student.class?.name));
     cell(x + 214, y + rowHeight * 3, leftWidth - 214, rowHeight, "Roll No.: ", valueFor(student.rollNo));
     cell(x, y + rowHeight * 4, 196, rowHeight, "Aadhaar No.: ", valueFor(student.aadhaarNumber));
     cell(x + 196, y + rowHeight * 4, 116, rowHeight, "Ad. Date: ", formatDate(student.admissionDate));
     cell(x + 312, y + rowHeight * 4, leftWidth - 312, rowHeight, "D.O.B.: ", formatDate(student.dob));
-    cell(x, y + rowHeight * 5, 214, rowHeight, "Mobile: ", valueFor(student.user?.phone || student.guardian?.phone));
+    cell(x, y + rowHeight * 5, 214, rowHeight, "Mobile: ", valueFor(student.user?.phone || student.fatherPhone || student.motherPhone || student.guardian?.phone));
     cell(x + 214, y + rowHeight * 5, leftWidth - 214, rowHeight, "Registration No.: ", student.admissionNo);
     cell(x, y + rowHeight * 6, width, 27, "Address: ", valueFor(student.address));
     doc.save().lineWidth(0.7).strokeColor("#202020").rect(x + leftWidth, y, width - leftWidth, rowHeight * 6).stroke().restore();
@@ -246,7 +262,7 @@ r.get("/:id/admission.pdf", role("admin"), async (req, res, next) => {
 
     const tableY = 374;
     const headerHeight = 23;
-    const feeRowHeight = 17.7;
+    const feeRowHeight = 15.5;
     const serialWidth = 47;
     const amountWidth = 111;
     const particularsWidth = width - serialWidth - amountWidth;
@@ -266,18 +282,24 @@ r.get("/:id/admission.pdf", role("admin"), async (req, res, next) => {
     });
     const summaryY = tableY + headerHeight + feeHeads.length * feeRowHeight;
     const summaryLabelWidth = particularsWidth + serialWidth - 111;
-    const summaryRows = [["One-time Total", oneTimeTotal], ["Paid", oneTimePaid], ["Dues", due]];
+    const summaryRows = [
+      ["One-time Total", oneTimeTotal],
+      [`School Fee (${monthLabel} ${admissionYear})`, firstMonthFee],
+      ["Total Fees", admissionTotal],
+      ["Paid", admissionPaid],
+      ["Dues", due],
+    ];
     summaryRows.forEach(([label, amount], index) => {
-      const top = summaryY + index * 19;
-      drawTableCell(x, top, summaryLabelWidth, 19, "", { size: 9 });
+      const top = summaryY + index * 17;
+      drawTableCell(x, top, summaryLabelWidth, 17, "", { size: 9 });
       const color = label === "Paid" ? maroon : ink;
-      drawTableCell(x + summaryLabelWidth, top, 111, 19, label, { bold: true, align: "center", size: 9, color });
-      drawTableCell(x + summaryLabelWidth + 111, top, amountWidth, 19, formatMoney(amount), { bold: true, align: "right", size: 9, color });
+      drawTableCell(x + summaryLabelWidth, top, 111, 17, label, { bold: true, align: "center", size: label.startsWith("School Fee") ? 7.5 : 9, color });
+      drawTableCell(x + summaryLabelWidth + 111, top, amountWidth, 17, formatMoney(amount), { bold: true, align: "right", size: 9, color });
     });
     if (lastPayment) {
-      doc.fillColor("#475569").font("Helvetica").fontSize(8).text(`Last one-time payment: ${formatDate(lastPayment.paidAt)} · Receipt ${lastPayment.receiptNo} · ${formatMoney(lastPayment.paidAmount)}`, x, summaryY + 61, { width, align: "left", lineBreak: false, ellipsis: true });
+      doc.fillColor("#475569").font("Helvetica").fontSize(8).text(`Last one-time payment: ${formatDate(lastPayment.paidAt)} · Receipt ${lastPayment.receiptNo} · ${formatMoney(lastPayment.paidAmount)}`, x, summaryY + summaryRows.length * 17 + 4, { width, align: "left", lineBreak: false, ellipsis: true });
     } else {
-      doc.fillColor("#475569").font("Helvetica").fontSize(8).text("No one-time payment has been recorded.", x, summaryY + 61, { width });
+      doc.fillColor("#475569").font("Helvetica").fontSize(8).text("No one-time payment has been recorded.", x, summaryY + summaryRows.length * 17 + 4, { width });
     }
     doc.moveTo(385, 762).lineTo(551, 762).strokeColor("#333333").lineWidth(0.8).stroke();
     doc.fillColor(ink).font("Helvetica").fontSize(10).text("Principal's Signature", 385, 769, { width: 166, align: "center" });

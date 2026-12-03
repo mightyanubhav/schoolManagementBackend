@@ -8,6 +8,7 @@ import Fee from "../models/Fee.js";
 import Exam from "../models/Exam.js";
 import { auth, role } from "../middleware/auth.js";
 import { reportRateLimit } from "../middleware/rateLimits.js";
+import { formatDate } from "../utils/date.js";
 
 const r = Router();
 r.use(auth());
@@ -113,7 +114,7 @@ r.get("/fees.xlsx", role("admin"), reportRateLimit, async (req, res, next) => {
         title: f.title,
         amount: f.amount,
         status: f.status,
-        dueDate: f.dueDate?.toISOString().slice(0, 10),
+        dueDate: f.dueDate ? formatDate(f.dueDate) : "",
       })
     );
     res.setHeader(

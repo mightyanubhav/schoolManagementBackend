@@ -118,7 +118,7 @@ function roundMoney(value) {
 }
 
 const miscCategoryLabels = {
-  uniform: "Uniform", books: "Books", stationery: "Stationery", shoes: "Shoes / Socks", trip: "Trip / Picnic",
+  uniform: "Uniform", tie: "Tie", belt: "Belt", idCard: "ID Card", schoolDiary: "School Diary", books: "Books", stationery: "Stationery", shoes: "Shoes / Socks", trip: "Trip / Picnic",
   event: "Event / Function", exam: "Exam / Board", transport: "Transport", fine: "Fine / Penalty", other: "Other",
 };
 

@@ -9,6 +9,8 @@ const studentSchema = new mongoose.Schema(
     rollNo: { type: String, maxlength: 20 },
     fatherName: { type: String, maxlength: 100 },
     motherName: { type: String, maxlength: 100 },
+    fatherPhone: { type: String, trim: true, match: [/^$|^\d{10}$/, "Father's mobile number must contain exactly 10 digits"] },
+    motherPhone: { type: String, trim: true, match: [/^$|^\d{10}$/, "Mother's mobile number must contain exactly 10 digits"] },
     caste: { type: String, maxlength: 80 },
     aadhaarNumber: { type: String, trim: true, match: [/^$|^\d{12}$/, "Aadhaar number must contain exactly 12 digits"] },
     dob: Date,

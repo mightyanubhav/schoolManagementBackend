@@ -15,6 +15,9 @@ const examSchema = new mongoose.Schema(
     class: { type: mongoose.Schema.Types.ObjectId, ref: "Class", required: true },
     subject: { type: mongoose.Schema.Types.ObjectId, ref: "Subject", required: true },
     students: [{ type: mongoose.Schema.Types.ObjectId, ref: "Student" }],
+    // Students the school has handed the admit card to: only they can download it from their own login.
+    // Kept on every exam of a group, so the whole group shares one list.
+    admitCardAccess: [{ type: mongoose.Schema.Types.ObjectId, ref: "Student" }],
     date: Date,
     // Start time of the exam (stored as 24-hour HH:MM, displayed in 12-hour format).
     time: { type: String, match: [/^(?:[01]\d|2[0-3]):[0-5]\d$/, "Exam start time must use HH:MM format"] },

@@ -13,6 +13,7 @@ import { auth, role } from "../middleware/auth.js";
 import { validate } from "../middleware/validate.js";
 import { parsePagination, setPaginationHeaders } from "../utils/pagination.js";
 import { downloadPrivateObject } from "../utils/cloudflareStorage.js";
+import { formatDate } from "../utils/date.js";
 
 const r = Router();
 r.use(auth());
@@ -77,6 +78,11 @@ const admitCardScheduleSchema = z.object({
   time: examTime,
   endTime: examTime,
 }).refine(endTimeAfterStart, endTimeIssue);
+const admitCardAccessSchema = z.object({
+  granted: z.boolean(),
+  all: z.boolean().optional(),
+  students: z.array(objectId).max(500).optional(),
+}).refine((value) => value.all || value.students?.length, { path: ["students"], message: "Select at least one student" });
 
 const marksSchema = z.object({
   marks: z.array(z.object({
@@ -631,7 +637,9 @@ r.get("/admit-cards", role("admin", "student"), async (req, res, next) => {
         class: exam.class,
         date: exam.date,
         subjects: [],
+        access: new Set(),
       };
+      for (const id of exam.admitCardAccess || []) group.access.add(String(id));
       if (group.term && exam.term && group.term.trim().toLowerCase() !== exam.term.trim().toLowerCase()) {
         group.term = "";
       }
@@ -648,8 +656,9 @@ r.get("/admit-cards", role("admin", "student"), async (req, res, next) => {
       if (!group.createdAt) group.createdAt = exam.createdAt;
       groups.set(key, group);
     }
-    res.json([...groups.values()].map(({ createdAt, ...group }) => ({
+    res.json([...groups.values()].map(({ createdAt, access, ...group }) => ({
       ...group,
+      ...(studentId ? { accessGranted: access.has(studentId) } : { accessStudentIds: [...access] }),
       title: examTitle(group.name, group.date || createdAt),
       session: academicSession(group.date || createdAt),
       subjects: group.subjects.sort(compareSchedule).map((subject, index) => ({ ...subject, shift: shiftLabel(index) })),
@@ -678,6 +687,28 @@ r.put("/:examId/admit-card-schedule", role("admin"), validate(admitCardScheduleS
   } catch (e) { next(e); }
 });
 
+// Give or take back a student's access to download their admit card (cards are distributed one by one).
+r.put("/:examId/admit-card-access", role("admin"), validate(admitCardAccessSchema), async (req, res, next) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.examId)) return res.status(400).json({ error: "Invalid exam id" });
+    const baseExam = await Exam.findById(req.params.examId);
+    if (!baseExam) return res.status(404).json({ error: "Exam not found" });
+    const groupFilter = examGroupFilter(baseExam);
+    const groupExams = await Exam.find(groupFilter).select("students").lean();
+    const rosterIds = [...new Set(groupExams.flatMap((exam) => exam.students || []).map(String))];
+    const studentFilter = { class: baseExam.class, ...(rosterIds.length && { _id: { $in: rosterIds } }) };
+    if (!req.body.all) studentFilter._id = { $in: req.body.students.filter((id) => !rosterIds.length || rosterIds.includes(id)) };
+    const students = await Student.find(studentFilter).select("_id").lean();
+    if (!students.length) return res.status(404).json({ error: "No matching students are enrolled for this exam" });
+    const ids = students.map((student) => student._id);
+    await Exam.updateMany(groupFilter, req.body.granted
+      ? { $addToSet: { admitCardAccess: { $each: ids } } }
+      : { $pull: { admitCardAccess: { $in: ids } } });
+    const updated = await Exam.find(groupFilter).select("admitCardAccess").lean();
+    res.json({ accessStudentIds: [...new Set(updated.flatMap((exam) => exam.admitCardAccess || []).map(String))] });
+  } catch (e) { next(e); }
+});
+
 r.get("/:examId/admit-cards/pdf", role("admin", "student"), async (req, res, next) => {
   try {
     if (!mongoose.isValidObjectId(req.params.examId)) return res.status(400).json({ error: "Invalid exam id" });
@@ -691,8 +722,7 @@ r.get("/:examId/admit-cards/pdf", role("admin", "student"), async (req, res, nex
       if (!selectedStudent || String(selectedStudent.class?._id) !== String(baseExam.class)) {
         return res.status(403).json({ error: "You can only download your own admit card" });
       }
-    } else {
-      if (!req.query.studentId) return res.status(400).json({ error: "Select a student to issue an admit card" });
+    } else if (req.query.studentId) {
       if (!mongoose.isValidObjectId(req.query.studentId)) return res.status(400).json({ error: "Invalid student id" });
       selectedStudent = await Student.findById(req.query.studentId)
         .populate("user", "name avatar")
@@ -711,8 +741,23 @@ r.get("/:examId/admit-cards/pdf", role("admin", "student"), async (req, res, nex
     if (selectedStudent && !groupExams.some((exam) => isExamRosterMember(exam, selectedStudent._id))) {
       return res.status(403).json({ error: "No exam in this group is assigned to this student" });
     }
+    if (req.user.role === "student" &&
+        !groupExams.some((exam) => (exam.admitCardAccess || []).some((id) => String(id) === String(selectedStudent._id)))) {
+      return res.status(403).json({ error: "Your admit card has not been issued yet. Please collect it from the school office." });
+    }
 
-    const students = [selectedStudent];
+    // No student chosen by the admin: print the whole class in one PDF, one card per page.
+    let students = [selectedStudent];
+    if (!selectedStudent) {
+      const rosterIds = [...new Set(groupExams.flatMap((exam) => exam.students || []).map(String))];
+      students = await Student.find({ class: baseExam.class, ...(rosterIds.length && { _id: { $in: rosterIds } }) })
+        .populate("user", "name avatar")
+        .populate("class", "name section")
+        .lean();
+      students.sort((a, b) => String(a.rollNo || "").localeCompare(String(b.rollNo || ""), undefined, { numeric: true }) ||
+        String(a.admissionNo).localeCompare(String(b.admissionNo), undefined, { numeric: true }));
+      if (!students.length) return res.status(404).json({ error: "No students are enrolled in this class" });
+    }
 
     const logo = await readFile(SCHOOL_LOGO_PATH);
     const terms = [...new Set(groupExams.map((exam) => exam.term?.trim()).filter(Boolean))];
@@ -720,7 +765,7 @@ r.get("/:examId/admit-cards/pdf", role("admin", "student"), async (req, res, nex
     const subtitle = terms.length === 1 ? `${title} · ${terms[0]}` : title;
     const fileName = title.replace(/[^a-z\d_-]/gi, "_");
     res.setHeader("Content-Type", "application/pdf");
-    res.setHeader("Content-Disposition", `attachment; filename="admit-cards-${fileName}.pdf"`);
+    res.setHeader("Content-Disposition", `attachment; filename="${selectedStudent ? "admit-card" : "class-admit-cards"}-${fileName}.pdf"`);
     const doc = new PDFDocument({ size: "A4", margin: 36 });
     doc.pipe(res);
     const x = 36;
@@ -796,7 +841,7 @@ r.get("/:examId/admit-cards/pdf", role("admin", "student"), async (req, res, nex
         const values = [
           exam.subject?.name || "Subject",
           exam.subject?.code || "—",
-          exam.date ? new Date(exam.date).toLocaleDateString("en-IN") : "To be announced",
+          formatDate(exam.date, "To be announced"),
           shiftLabel(index),
           formatTimeRange(exam.time, exam.endTime),
         ];
@@ -815,7 +860,7 @@ r.get("/:examId/admit-cards/pdf", role("admin", "student"), async (req, res, nex
       doc.moveTo(x + width - 178, signatureY).lineTo(x + width - 18, signatureY).strokeColor("#333333").lineWidth(0.7).stroke();
       doc.fillColor("#172033").font("Helvetica").fontSize(9).text("Class Teacher", x + 18, signatureY + 6, { width: 160, align: "center" });
       doc.text("Principal", x + width - 178, signatureY + 6, { width: 160, align: "center" });
-      doc.fillColor("#64748b").fontSize(7.5).text(`Generated ${new Date().toLocaleDateString("en-IN")} · ${currentStudent.admissionNo}`, x, 790, { width, align: "center" });
+      doc.fillColor("#64748b").fontSize(7.5).text(`Generated ${formatDate(new Date())} · ${currentStudent.admissionNo}`, x, 790, { width, align: "center" });
     }
     doc.end();
   } catch (e) { next(e); }
@@ -1033,7 +1078,6 @@ r.get("/results/consolidated/:examId/pdf", role("admin", "teacher", "student"), 
     doc.pipe(res);
     const x = 36;
     const width = 523;
-    const formatDate = (value) => value ? new Date(value).toLocaleDateString("en-IN") : "—";
     const money = (value) => Number(value || 0).toLocaleString("en-IN", { maximumFractionDigits: 2 });
     const examHeading = examTitle(baseExam.name, earliestDate(groupExams) || baseExam.date);
     const title = baseExam.term ? `${examHeading} · ${baseExam.term}` : examHeading;
@@ -1054,7 +1098,7 @@ r.get("/results/consolidated/:examId/pdf", role("admin", "teacher", "student"), 
         [`Father's Name: ${currentStudent.fatherName || currentStudent.guardian?.name || "—"}`, 19],
         [`Mother's Name: ${currentStudent.motherName || "—"}`, 19],
         [`Class: ${currentStudent.class?.name || "—"} · Section ${currentStudent.class?.section || "A"}     Roll No.: ${currentStudent.rollNo || "—"}`, 19],
-        [`Admission No.: ${currentStudent.admissionNo || "—"}     DOB: ${formatDate(currentStudent.dob)}`, 19],
+        [`Registration No.: ${currentStudent.admissionNo || "—"}     DOB: ${formatDate(currentStudent.dob)}`, 19],
         [`Aadhaar: ${currentStudent.aadhaarNumber ? `XXXX XXXX ${currentStudent.aadhaarNumber.slice(-4)}` : "—"}     Gender: ${currentStudent.gender || "—"}     Caste: ${currentStudent.caste || "—"}`, 19],
       ];
       const infoCell = (top, text, height) => {
