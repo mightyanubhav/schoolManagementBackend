@@ -216,6 +216,7 @@ r.get("/me", role("student"), async (req, res, next) => {
         paidAmount,
         dueAmount,
         state: dueAmount === 0 ? "paid" : isFuturePeriod ? "upcoming" : isPastPeriod ? "overdue" : "due",
+        isFuture: isFuturePeriod,
       };
     }).filter((item) => item?.totalFee > 0);
 
@@ -234,10 +235,12 @@ r.get("/me", role("student"), async (req, res, next) => {
       monthlyDues,
       miscFees,
       miscSummary: misc,
+      // Totals cover only months up to the current one. Upcoming months count
+      // only for what has already been paid in advance.
       totals: {
-        total: oneTimeTotal + monthlyFee * monthlyDues.length + misc.total,
+        total: oneTimeTotal + monthlyDues.reduce((total, item) => total + (item.isFuture ? item.paidAmount : item.totalFee), 0) + misc.total,
         paid: oneTimePaid + monthlyDues.reduce((total, item) => total + item.paidAmount, 0) + misc.paid,
-        due: Math.max(0, oneTimeTotal - oneTimePaid) + monthlyDues.reduce((total, item) => total + item.dueAmount, 0) + misc.due,
+        due: Math.max(0, oneTimeTotal - oneTimePaid) + monthlyDues.reduce((total, item) => total + (item.isFuture ? 0 : item.dueAmount), 0) + misc.due,
       },
       payments,
       paymentSummary: {
