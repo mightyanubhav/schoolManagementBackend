@@ -22,6 +22,8 @@ const SCHOOL_NAME = "Baal Niketan School";
 const SCHOOL_ADDRESS = "Jonki, Basua, Aurai, Muzaffarpur 843321";
 const SCHOOL_LOGO_PATH = new URL("../assets/schoolLogo.png", import.meta.url);
 
+const SHIFT_ORDINALS = ["First", "Second", "Third", "Fourth"];
+
 const objectId = z.string().regex(/^[a-f\d]{24}$/i, "Invalid record id");
 const examTime = z.preprocess(
   (value) => value === "" ? null : value,
@@ -43,12 +45,23 @@ const examSchema = z.object({
   path: ["passMarks"],
   message: "Passing marks cannot exceed maximum marks",
 }).refine(endTimeAfterStart, endTimeIssue);
+const examSession = z.preprocess(
+  (value) => value == null ? "" : value,
+  z.string().trim().regex(/^(?:\d{4}-\d{4})?$/, "Choose a valid academic session")
+);
+const examShift = z.preprocess(
+  (value) => value === "" || value == null ? null : value,
+  z.coerce.number().int().min(1).max(SHIFT_ORDINALS.length).nullable().optional()
+);
 const groupedExamSchema = z.object({
   name: z.string().trim().min(1).max(120),
   term: z.string().trim().max(80).optional(),
+  // Chosen by the user when creating the exam; empty means no session is printed.
+  session: examSession,
   class: objectId,
   subjects: z.array(z.object({
     subject: objectId,
+    shift: examShift,
     date: z.preprocess((value) => value === "" || value == null ? null : value, z.coerce.date().nullable()),
     time: examTime,
     endTime: examTime,
@@ -75,6 +88,7 @@ const studentResultQuerySchema = z.object({
 });
 const admitCardScheduleSchema = z.object({
   date: z.preprocess((value) => value === "" || value == null ? null : value, z.coerce.date().nullable()),
+  shift: examShift,
   time: examTime,
   endTime: examTime,
 }).refine(endTimeAfterStart, endTimeIssue);
@@ -150,22 +164,12 @@ function normalizeExamName(name) {
   return String(name || "").trim().replace(/\s+\d{4}$/, "").replace(/\s+/g, " ");
 }
 
-// Academic sessions run April–March, so an exam in March 2027 belongs to "2026-2027".
-function academicSession(date) {
-  const value = date ? new Date(date) : new Date();
-  const startYear = value.getMonth() >= 3 ? value.getFullYear() : value.getFullYear() - 1;
-  return `${startYear}-${startYear + 1}`;
-}
-
-// Exam name first, then the session: e.g. "Annual Exam 2026-2027".
-function examTitle(name, date) {
+// Exam name first, then the session the user chose when creating it: e.g. "Annual Exam 2026-2027".
+// No session is added automatically.
+function examTitle(name, session) {
   const baseName = normalizeExamName(name);
-  if (/\d{4}\s*[-–/]\s*\d{2,4}$/.test(baseName)) return baseName;
-  return `${baseName} ${academicSession(date)}`;
-}
-
-function earliestDate(items) {
-  return items.map((item) => item.date).filter(Boolean).sort((a, b) => new Date(a) - new Date(b))[0] || null;
+  if (!session || /\d{4}\s*[-–/]\s*\d{2,4}$/.test(baseName)) return baseName;
+  return `${baseName} ${session}`;
 }
 
 function formatTime12(value) {
@@ -180,11 +184,9 @@ function formatTimeRange(start, end) {
   return "To be announced";
 }
 
-const SHIFT_ORDINALS = ["First", "Second", "Third", "Fourth", "Fifth", "Sixth", "Seventh", "Eighth", "Ninth", "Tenth",
-  "Eleventh", "Twelfth", "Thirteenth", "Fourteenth", "Fifteenth", "Sixteenth", "Seventeenth", "Eighteenth", "Nineteenth", "Twentieth"];
-
-function shiftLabel(index) {
-  return `${SHIFT_ORDINALS[index] || `${index + 1}th`} Shift`;
+// Shift is picked manually per subject (1 = First Shift … 4 = Fourth Shift).
+function shiftLabel(shift) {
+  return SHIFT_ORDINALS[shift - 1] ? `${SHIFT_ORDINALS[shift - 1]} Shift` : "—";
 }
 
 // Chronological order for an admit card: dated papers first, then by start time, then subject name.
@@ -319,8 +321,8 @@ function examGroupSummary(exams) {
   return {
     _id: firstExam.groupId || firstExam._id,
     name: normalizeExamName(firstExam.name),
-    title: examTitle(firstExam.name, date || firstExam.createdAt),
-    session: academicSession(date || firstExam.createdAt),
+    title: examTitle(firstExam.name, firstExam.session),
+    session: firstExam.session || "",
     term: exams.every((exam) => (exam.term || "").trim().toLowerCase() === (firstExam.term || "").trim().toLowerCase()) ? firstExam.term || "" : "",
     year: date ? new Date(date).getFullYear() : null,
     class: firstExam.class,
@@ -358,7 +360,7 @@ r.get("/groups", role("admin", "teacher"), async (req, res, next) => {
     }
 
     const exams = await Exam.find(filter)
-      .select("groupId name term class subject students date time endTime maxMarks passMarks status marks.student createdAt")
+      .select("groupId name term session class subject students date time endTime maxMarks passMarks status marks.student createdAt")
       .populate("class", "name section")
       .populate("subject", "name code class")
       .sort({ date: -1, createdAt: -1, _id: -1 })
@@ -397,7 +399,7 @@ r.get("/groups", role("admin", "teacher"), async (req, res, next) => {
 
 r.post("/groups", role("admin", "teacher"), validate(groupedExamSchema), async (req, res, next) => {
   try {
-    const { name, term, class: classId, subjects } = req.body;
+    const { name, term, session, class: classId, subjects } = req.body;
     const [schoolClass, selectedSubjects, students] = await Promise.all([
       Class.findById(classId).select("_id"),
       Subject.find({ _id: { $in: subjects.map((subject) => subject.subject) } }).select("_id class"),
@@ -428,9 +430,11 @@ r.post("/groups", role("admin", "teacher"), validate(groupedExamSchema), async (
       groupId,
       name,
       term,
+      session: session || undefined,
       class: classId,
       subject: item.subject,
       date: item.date,
+      shift: item.shift || undefined,
       maxMarks: item.maxMarks,
       passMarks: item.passMarks,
       time: item.time || undefined,
@@ -438,7 +442,7 @@ r.post("/groups", role("admin", "teacher"), validate(groupedExamSchema), async (
       students: students.map((student) => student._id),
       status: "draft",
     })));
-    res.status(201).json({ _id: groupId, name, term: term || "", class: classId, subjects: subjects.length });
+    res.status(201).json({ _id: groupId, name, term: term || "", session: session || "", class: classId, subjects: subjects.length });
   } catch (e) { next(e); }
 });
 
@@ -633,6 +637,7 @@ r.get("/admit-cards", role("admin", "student"), async (req, res, next) => {
         _id: exam._id,
         name: normalizeExamName(exam.name),
         term: exam.term || "",
+        session: exam.session || "",
         year,
         class: exam.class,
         date: exam.date,
@@ -648,6 +653,7 @@ r.get("/admit-cards", role("admin", "student"), async (req, res, next) => {
         name: exam.subject?.name || "Subject",
         code: exam.subject?.code || "",
         date: exam.date,
+        shift: exam.shift || null,
         time: exam.time || "",
         endTime: exam.endTime || "",
         status: exam.status || "draft",
@@ -659,9 +665,8 @@ r.get("/admit-cards", role("admin", "student"), async (req, res, next) => {
     res.json([...groups.values()].map(({ createdAt, access, ...group }) => ({
       ...group,
       ...(studentId ? { accessGranted: access.has(studentId) } : { accessStudentIds: [...access] }),
-      title: examTitle(group.name, group.date || createdAt),
-      session: academicSession(group.date || createdAt),
-      subjects: group.subjects.sort(compareSchedule).map((subject, index) => ({ ...subject, shift: shiftLabel(index) })),
+      title: examTitle(group.name, group.session),
+      subjects: group.subjects.sort(compareSchedule).map((subject) => ({ ...subject, shiftLabel: shiftLabel(subject.shift) })),
     })).sort((a, b) => new Date(a.date || 0) - new Date(b.date || 0)));
   } catch (e) { next(e); }
 });
@@ -672,6 +677,7 @@ r.put("/:examId/admit-card-schedule", role("admin"), validate(admitCardScheduleS
     const exam = await Exam.findById(req.params.examId);
     if (!exam) return res.status(404).json({ error: "Exam not found" });
     exam.date = req.body.date;
+    if (Object.hasOwn(req.body, "shift")) exam.shift = req.body.shift || undefined;
     if (Object.hasOwn(req.body, "time")) exam.time = req.body.time || undefined;
     if (Object.hasOwn(req.body, "endTime")) exam.endTime = req.body.endTime || undefined;
     if (exam.time && exam.endTime && exam.endTime <= exam.time) {
@@ -681,6 +687,7 @@ r.put("/:examId/admit-card-schedule", role("admin"), validate(admitCardScheduleS
     res.json({
       _id: exam._id,
       date: exam.date,
+      shift: exam.shift || null,
       time: exam.time || "",
       endTime: exam.endTime || "",
     });
@@ -761,7 +768,7 @@ r.get("/:examId/admit-cards/pdf", role("admin", "student"), async (req, res, nex
 
     const logo = await readFile(SCHOOL_LOGO_PATH);
     const terms = [...new Set(groupExams.map((exam) => exam.term?.trim()).filter(Boolean))];
-    const title = examTitle(baseExam.name, earliestDate(groupExams) || baseExam.createdAt);
+    const title = examTitle(baseExam.name, baseExam.session);
     const subtitle = terms.length === 1 ? `${title} · ${terms[0]}` : title;
     const fileName = title.replace(/[^a-z\d_-]/gi, "_");
     res.setHeader("Content-Type", "application/pdf");
@@ -795,10 +802,10 @@ r.get("/:examId/admit-cards/pdf", role("admin", "student"), async (req, res, nex
       const infoY = 137;
       const infoRows = [
         ["Student", currentStudent.user?.name || "—"],
-        ["Admission No.", currentStudent.admissionNo || "—"],
+        ["Father's Name", currentStudent.fatherName || currentStudent.guardian?.name || "—"],
+        ["Registration No.", currentStudent.admissionNo || "—"],
         ["Class / Section", `${currentStudent.class?.name || "—"} / ${currentStudent.class?.section || "A"}`],
         ["Roll No.", currentStudent.rollNo || "—"],
-        ["Father / Guardian", currentStudent.fatherName || currentStudent.guardian?.name || "—"],
       ];
       const photoWidth = 130;
       const infoWidth = width - photoWidth;
@@ -842,7 +849,7 @@ r.get("/:examId/admit-cards/pdf", role("admin", "student"), async (req, res, nex
           exam.subject?.name || "Subject",
           exam.subject?.code || "—",
           formatDate(exam.date, "To be announced"),
-          shiftLabel(index),
+          shiftLabel(exam.shift),
           formatTimeRange(exam.time, exam.endTime),
         ];
         let cellX = x;
@@ -883,7 +890,7 @@ r.get("/results/consolidated", role("admin", "student"), async (req, res, next) 
     for (const exam of exams) {
       const year = exam.date ? new Date(exam.date).getFullYear() : null;
       const key = examGroupKey(exam);
-      const group = groups.get(key) || { _id: exam._id, name: normalizeExamName(exam.name), term: exam.term || "", year, class: exam.class, date: exam.date, subjects: [] };
+      const group = groups.get(key) || { _id: exam._id, name: normalizeExamName(exam.name), term: exam.term || "", session: exam.session || "", year, class: exam.class, date: exam.date, subjects: [] };
       if (group.term && exam.term && group.term.trim().toLowerCase() !== exam.term.trim().toLowerCase()) {
         group.term = "";
       }
@@ -915,8 +922,7 @@ r.get("/results/consolidated", role("admin", "student"), async (req, res, next) 
     ]) : [];
     const countByClass = new Map(rosterCounts.map((item) => [String(item._id), item.count]));
     const results = result.map((group) => {
-      group.title = examTitle(group.name, group.date);
-      group.session = academicSession(group.date);
+      group.title = examTitle(group.name, group.session);
       group.subjects.sort((a, b) => a.name.localeCompare(b.name));
       if (studentId) {
         group.totalMarks = group.subjects.reduce((sum, subject) => sum + (subject.attendance === "absent" ? 0 : Number(subject.marks || 0)), 0);
@@ -975,7 +981,7 @@ r.get("/results/consolidated/students", role("admin", "teacher"), async (req, re
     for (const exam of exams) {
       const year = exam.date ? new Date(exam.date).getFullYear() : null;
       const key = examGroupKey(exam);
-      const group = groupsByClass.get(key) || { _id: exam._id, name: normalizeExamName(exam.name), term: exam.term || "", year, class: exam.class, date: exam.date, subjects: [] };
+      const group = groupsByClass.get(key) || { _id: exam._id, name: normalizeExamName(exam.name), term: exam.term || "", session: exam.session || "", year, class: exam.class, date: exam.date, subjects: [] };
       if (group.term && exam.term && group.term.trim().toLowerCase() !== exam.term.trim().toLowerCase()) {
         group.term = "";
       }
@@ -1008,8 +1014,8 @@ r.get("/results/consolidated/students", role("admin", "teacher"), async (req, re
         return {
           _id: group._id,
           name: group.name,
-          title: examTitle(group.name, group.date),
-          session: academicSession(group.date),
+          title: examTitle(group.name, group.session),
+          session: group.session,
           term: group.term,
           year: group.year,
           date: group.date,
@@ -1079,7 +1085,7 @@ r.get("/results/consolidated/:examId/pdf", role("admin", "teacher", "student"), 
     const x = 36;
     const width = 523;
     const money = (value) => Number(value || 0).toLocaleString("en-IN", { maximumFractionDigits: 2 });
-    const examHeading = examTitle(baseExam.name, earliestDate(groupExams) || baseExam.date);
+    const examHeading = examTitle(baseExam.name, baseExam.session);
     const title = baseExam.term ? `${examHeading} · ${baseExam.term}` : examHeading;
 
     for (const [studentIndex, currentStudent] of students.entries()) {

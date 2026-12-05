@@ -44,7 +44,8 @@ const schema = z.object({
   }
 });
 
-r.get("/", role("admin"), async (req, res, next) => {
+// Admins see every record; a teacher sees only their own salary records (read-only).
+r.get("/", role("admin", "teacher"), async (req, res, next) => {
   try {
     const parsedQuery = listQuerySchema.safeParse(req.query);
     if (!parsedQuery.success) return res.status(400).json({ error: "Invalid salary filters" });
@@ -56,7 +57,11 @@ r.get("/", role("admin"), async (req, res, next) => {
     if (query.month) filter.month = query.month;
     if (query.year) filter.year = query.year;
     if (query.status) filter.status = query.status;
-    if (query.q) {
+    if (req.user.role === "teacher") {
+      const teacher = await Teacher.findOne({ user: req.user.id }).select("_id");
+      if (!teacher) return res.status(404).json({ error: "Teacher record not found" });
+      filter.teacher = teacher._id;
+    } else if (query.q) {
       const q = query.q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       const users = await User.find({ name: { $regex: q, $options: "i" } }).select("_id");
       const teachers = await Teacher.find({
