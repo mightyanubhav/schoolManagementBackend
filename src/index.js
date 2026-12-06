@@ -7,6 +7,7 @@ import helmet from "helmet";
 import compression from "compression";
 import morgan from "morgan";
 import rateLimit from "express-rate-limit";
+import mongoose from "mongoose";
 
 import { connectDB } from "./config/db.js";
 import { notFound, errorHandler } from "./middleware/error.js";
@@ -55,6 +56,23 @@ if (isProd) {
     );
   }
 
+  if (process.env.TEST === "true") {
+    throw new Error("TEST=true is not allowed in production");
+  }
+
+  if (process.env.NODE_ENV !== "production") {
+    throw new Error("NODE_ENV must be 'production' when DEPLOYMENT=true");
+  }
+
+  if (process.env.TEST_PASSWORD) {
+    console.warn("TEST_PASSWORD is set in production; remove it. It is ignored.");
+  }
+
+  const mongoUri = process.env.MONGO_URI.trim();
+  if (!mongoUri.startsWith("mongodb+srv://") && !/[?&](tls|ssl)=true\b/i.test(mongoUri)) {
+    throw new Error("MONGO_URI must use TLS in production (mongodb+srv:// or tls=true)");
+  }
+
   if (process.env.JWT_SECRET.length < 32) {
     throw new Error(
       "JWT_SECRET must be at least 32 characters long"
@@ -91,6 +109,12 @@ if (isProd) {
   }
 }
 
+// Cloud Run sits behind one Google front-end proxy: trust exactly one hop so
+// rate limits key on the real client IP instead of the proxy's.
+if (isProd) {
+  app.set("trust proxy", 1);
+}
+
 // Security & performance middleware
 app.use(
   helmet({
@@ -120,7 +144,9 @@ app.use(
         return callback(null, true);
       }
 
-      return callback(new Error("Origin not allowed by CORS"));
+      const error = new Error("Origin not allowed by CORS");
+      error.status = 403;
+      return callback(error);
     },
     credentials: true,
     exposedHeaders: [
@@ -192,8 +218,18 @@ async function startServer() {
     // This function must be safe to run repeatedly.
     await bootstrap();
 
-    app.listen(port, "0.0.0.0", () => {
+    const server = app.listen(port, "0.0.0.0", () => {
       console.log(`API running on port ${port}`);
+    });
+
+    // Cloud Run sends SIGTERM before stopping an instance: finish in-flight
+    // requests and close the database connection cleanly.
+    process.on("SIGTERM", () => {
+      server.close(async () => {
+        await mongoose.disconnect().catch(() => {});
+        process.exit(0);
+      });
+      setTimeout(() => process.exit(0), 8000).unref();
     });
   } catch (error) {
     console.error("Server startup failed:", error);
