@@ -38,6 +38,7 @@ r.post("/login", loginRateLimit, validate(loginSchema), async (req, res, next) =
       User.find({
         $or: [
           { email: identifier.toLowerCase() },
+          { loginId: idPattern },
           ...(phoneValues.length ? [{ phone: { $in: phoneValues } }] : []),
         ],
       }).select("_id"),
