@@ -27,6 +27,8 @@ const schema = z.object({
   gender: z.enum(["male", "female"]),
   joinDate: z.coerce.date(),
   qualification: z.string().trim().max(200).optional(),
+  // Optional monthly salary; an empty value clears it.
+  salary: z.preprocess((value) => value === "" || value == null ? undefined : value, z.coerce.number().nonnegative().max(1_000_000_000).optional()),
 });
 const updateSchema = z.object({
   name: z.string().trim().min(1).max(100),
@@ -38,6 +40,8 @@ const updateSchema = z.object({
   gender: z.enum(["male", "female"]),
   joinDate: z.coerce.date(),
   qualification: z.string().trim().max(200).optional(),
+  // Optional monthly salary; an empty value clears it.
+  salary: z.preprocess((value) => value === "" || value == null ? undefined : value, z.coerce.number().nonnegative().max(1_000_000_000).optional()),
 });
 
 const allowedProfileTypes = new Set(["image/jpeg", "image/png", "image/webp"]);
@@ -122,7 +126,7 @@ r.get("/", role("admin"), async (req, res, next) => {
     const pagination = parsePagination(req, res);
     if (!pagination) return;
     const [list, total] = await Promise.all([
-      Teacher.find().select("user employeeId subjects classes gender joinDate qualification documents")
+      Teacher.find().select("user employeeId subjects classes gender joinDate qualification documents salary")
         .populate("user", "name email phone avatar")
         .populate("subjects", "name code")
         .populate("classes", "name section")
@@ -154,7 +158,7 @@ r.post("/", role("admin"), receiveTeacherFiles, normalizeAssignments, validate(s
   let teacher;
   const uploadedKeys = [];
   try {
-    const { name, email, phone, temporaryPassword, subjects, classes, gender, joinDate, qualification } = req.body;
+    const { name, email, phone, temporaryPassword, subjects, classes, gender, joinDate, qualification, salary } = req.body;
     const assignmentError = await validateAssignments({ subjects, classes });
     if (assignmentError) return res.status(400).json({ error: assignmentError });
 
@@ -178,6 +182,7 @@ r.post("/", role("admin"), receiveTeacherFiles, normalizeAssignments, validate(s
       gender,
       joinDate,
       qualification,
+      salary,
     });
 
     if (profileImage) {
@@ -289,6 +294,7 @@ r.put("/:id", role("admin"), receiveTeacherFiles, normalizeAssignments, validate
       teacher.gender = req.body.gender;
       teacher.joinDate = req.body.joinDate;
       teacher.qualification = req.body.qualification;
+      teacher.salary = req.body.salary;
       await teacher.save();
 
       await Subject.updateMany({ teacher: teacher._id, _id: { $nin: req.body.subjects } }, { $unset: { teacher: 1 } });
