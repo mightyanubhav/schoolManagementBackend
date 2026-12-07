@@ -17,7 +17,9 @@ const optionalId = z.preprocess(
 );
 const timetableSchema = z.object({
   slots: z.array(z.object({
-    day: z.enum(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]),
+    day: z.enum(["Tue", "Wed", "Thu", "Fri", "Sat", "Sun"], {
+      error: "Monday is the school holiday. Choose a day from Tuesday to Sunday",
+    }),
     start: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/),
     end: z.string().regex(/^(?:[01]\d|2[0-3]):[0-5]\d$/),
     subject: z.string().regex(/^[a-f\d]{24}$/i),

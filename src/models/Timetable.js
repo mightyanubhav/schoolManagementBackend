@@ -1,7 +1,7 @@
 import mongoose from "mongoose";
 
 const slotSchema = new mongoose.Schema({
-  day: { type: String, enum: ["Mon","Tue","Wed","Thu","Fri","Sat"], required: true },
+  day: { type: String, enum: ["Tue","Wed","Thu","Fri","Sat","Sun"], required: true },
   start: String,
   end: String,
   subject: { type: mongoose.Schema.Types.ObjectId, ref: "Subject" },

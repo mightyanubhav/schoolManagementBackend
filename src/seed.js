@@ -48,7 +48,7 @@ function recentSchoolDays(count) {
   const day = new Date();
   day.setHours(0, 0, 0, 0);
   while (days.length < count) {
-    if (day.getDay() !== 0 && day.getDay() !== 6) days.push(new Date(day));
+    if (day.getDay() !== 1) days.push(new Date(day)); // Monday is the school holiday
     day.setDate(day.getDate() - 1);
   }
   return days;
@@ -186,7 +186,7 @@ async function seedDemo() {
   ];
   await Timetable.create(timetableData.map(({ class: schoolClass, codes }) => ({
     class: schoolClass._id,
-    slots: ["Mon", "Tue", "Wed", "Thu", "Fri"].flatMap((day) =>
+    slots: ["Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].flatMap((day) =>
       codes.map((code, index) => ({
         day,
         start: `${String(9 + index * 2).padStart(2, "0")}:00`,
