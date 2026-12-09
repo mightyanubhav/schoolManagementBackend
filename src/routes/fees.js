@@ -257,6 +257,108 @@ r.get("/me", role("student"), async (req, res, next) => {
   } catch (e) { next(e); }
 });
 
+r.get("/parent", role("parent"), async (req, res, next) => {
+  try {
+    const now = new Date();
+    const academicYear = now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1;
+    const children = await Student.find({ parentUser: req.user.id })
+      .select("admissionNo rollNo class user admissionDate")
+      .populate("user", "name")
+      .populate("class", "name section")
+      .lean();
+    if (!children.length) return res.json({ academicYear, month: now.getMonth() + 1, year: now.getFullYear(), children: [] });
+
+    const studentIds = children.map((student) => student._id);
+    const [structures, paymentTotals, miscFees, legacyFees] = await Promise.all([
+      FeeStructure.find({ student: { $in: studentIds } }).lean(),
+      FeePayment.aggregate([
+        { $match: { student: { $in: studentIds } } },
+        { $group: {
+          _id: { student: "$student", type: "$type", month: "$month", year: "$year" },
+          paidAmount: { $sum: "$paidAmount" },
+        } },
+      ]),
+      miscFeesWithBalance({
+        student: { $in: studentIds },
+        chargedOn: { $lt: new Date(now.getFullYear(), now.getMonth() + 1, 1) },
+      }),
+      Fee.find({
+        student: { $in: studentIds },
+        $or: [
+          { dueDate: { $exists: false } },
+          { dueDate: null },
+          { dueDate: { $lt: new Date(now.getFullYear(), now.getMonth() + 1, 1) } },
+        ],
+      }).sort({ dueDate: 1, createdAt: -1 }).lean(),
+    ]);
+
+    const structureByStudent = new Map(structures.map((item) => [String(item.student), item]));
+    const paidByStudentPeriod = new Map(paymentTotals.map((item) => [
+      `${item._id.student}:${item._id.type}:${item._id.year || ""}:${item._id.month || ""}`,
+      item.paidAmount,
+    ]));
+    const miscByStudent = new Map();
+    for (const fee of miscFees) {
+      const key = String(fee.student);
+      const list = miscByStudent.get(key) || [];
+      list.push(fee);
+      miscByStudent.set(key, list);
+    }
+    const legacyByStudent = new Map();
+    for (const fee of legacyFees) {
+      const key = String(fee.student);
+      const list = legacyByStudent.get(key) || [];
+      list.push(fee);
+      legacyByStudent.set(key, list);
+    }
+
+    const currentMonth = now.getMonth() + 1;
+    const currentYear = now.getFullYear();
+    const isDueByNow = (year, month) =>
+      year < currentYear || (year === currentYear && month <= currentMonth);
+
+    res.json({
+      academicYear,
+      month: currentMonth,
+      year: currentYear,
+      children: children.map((student) => {
+        const structure = structureByStudent.get(String(student._id));
+        const oneTimeTotal = sumItems(structure ? obligationItems(structure) : []);
+        const oneTimePaid = paidByStudentPeriod.get(`${student._id}:one-time::`) || 0;
+        const monthlyFee = recurringSchoolFee(structure);
+        const admissionDate = student.admissionDate || new Date(academicYear, 3, 1);
+        const monthlyDues = Array.from({ length: 12 }, (_, index) => {
+          const month = (index + 3) % 12 + 1;
+          const year = month < 4 ? academicYear + 1 : academicYear;
+          if (year < admissionDate.getFullYear() ||
+              (year === admissionDate.getFullYear() && month < admissionDate.getMonth() + 1)) return null;
+          const paidAmount = paidByStudentPeriod.get(`${student._id}:monthly:${year}:${month}`) || 0;
+          return { month, year, paidAmount, dueAmount: Math.max(0, monthlyFee - paidAmount) };
+        }).filter(Boolean);
+        const misc = miscSummary(miscByStudent.get(String(student._id)) || []);
+        const currentMonthly = monthlyDues.find((item) => item.month === currentMonth && item.year === currentYear);
+        const monthlyDueToDate = monthlyDues.filter((item) => isDueByNow(item.year, item.month));
+        const dueTillCurrentMonth =
+          Math.max(0, oneTimeTotal - oneTimePaid) +
+          monthlyDueToDate.reduce((total, item) => total + item.dueAmount, 0) +
+          misc.due;
+
+        return {
+          student,
+          currentMonth: {
+            totalFee: currentMonthly ? monthlyFee : 0,
+            paidAmount: currentMonthly?.paidAmount || 0,
+            dueAmount: currentMonthly?.dueAmount || 0,
+          },
+          dueTillCurrentMonth: roundMoney(dueTillCurrentMonth),
+          monthlyFee,
+          legacyFees: legacyByStudent.get(String(student._id)) || [],
+        };
+      }),
+    });
+  } catch (e) { next(e); }
+});
+
 r.get("/students", role("admin"), async (req, res, next) => {
   try {
     const parsedQuery = studentSearchSchema.safeParse(req.query);
@@ -490,10 +592,18 @@ r.get("/report", role("admin"), reportRateLimit, async (req, res, next) => {
     const pagination = parsePagination(req, res);
     if (!pagination) return;
     const { year, month: selectedMonth, q } = parsedQuery.data;
-    const academicYear = year || new Date().getFullYear();
+    const now = new Date();
+    const academicYear = year || (now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1);
+    const allAcademicMonths = [4, 5, 6, 7, 8, 9, 10, 11, 12, 1, 2, 3];
     const monthNumbers = selectedMonth
       ? [selectedMonth]
-      : [4, 5, 6, 7, 8, 9, 10, 11, 12, 1, 2, 3];
+      : academicYear === (now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1)
+        ? allAcademicMonths.filter((month) => {
+          const monthYear = month < 4 ? academicYear + 1 : academicYear;
+          return monthYear < now.getFullYear() ||
+            (monthYear === now.getFullYear() && month <= now.getMonth() + 1);
+        })
+        : allAcademicMonths;
     const students = await Student.find()
       .select("admissionNo rollNo class user")
       .populate("user", "name")
@@ -505,10 +615,14 @@ r.get("/report", role("admin"), reportRateLimit, async (req, res, next) => {
     const payments = await FeePayment.find({ student: { $in: studentIds }, type: { $ne: "misc" } }).lean();
     const sessionStart = new Date(academicYear, 3, 1);
     const sessionEnd = new Date(academicYear + 1, 3, 1);
-    const miscFees = await miscFeesWithBalance({
+    const miscFilter = {
       student: { $in: studentIds },
       chargedOn: { $gte: sessionStart, $lt: sessionEnd },
-    });
+    };
+    if (!selectedMonth && academicYear === (now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1)) {
+      miscFilter.chargedOn.$lt = new Date(now.getFullYear(), now.getMonth() + 1, 1);
+    }
+    const miscFees = await miscFeesWithBalance(miscFilter);
     const miscByStudent = new Map();
     for (const fee of miscFees) {
       const chargedOn = new Date(fee.chargedOn);
@@ -595,7 +709,6 @@ r.get("/report", role("admin"), reportRateLimit, async (req, res, next) => {
       // Pending amount already owed today (excludes monthly fees for months that have not started yet).
       dueToDate: roundMoney(filteredRows.reduce((total, row) => {
         if (row.type === "monthly") {
-          const now = new Date();
           const isFuture = row.year > now.getFullYear() || (row.year === now.getFullYear() && row.month > now.getMonth() + 1);
           if (isFuture) return total;
         }
