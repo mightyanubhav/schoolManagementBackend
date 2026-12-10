@@ -51,18 +51,26 @@ const structureSchema = z.object({
   dressFee: z.coerce.number().nonnegative().max(1_000_000_000).default(0),
   previousDues: z.coerce.number().nonnegative().max(1_000_000_000).default(0),
   monthlyFee: z.coerce.number().nonnegative().max(1_000_000_000).default(0),
+  // "YYYY-MM": first month the monthly school fee is charged.
+  billingStart: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/, "Choose the month fees start from").optional(),
 });
 
 const objectIdString = z.string().regex(/^[a-f\d]{24}$/i, "Invalid record id");
 const paymentSchema = z.object({
   student: z.string().regex(/^[a-f\d]{24}$/i, "Invalid student"),
-  type: z.enum(["one-time", "monthly", "misc"]),
+  type: z.enum(["one-time", "monthly", "misc", "advance"]),
   miscFee: objectIdString.optional(),
   month: z.coerce.number().int().min(1).max(12).optional(),
   year: z.coerce.number().int().min(2000).max(2100).optional(),
-  paidAmount: z.coerce.number().positive().max(1_000_000_000),
+  // Cash received at the counter. Anything above the due is saved as advance.
+  paidAmount: z.coerce.number().nonnegative().max(1_000_000_000),
+  // Settle the due from the student's advance balance first.
+  useAdvance: z.boolean().optional().default(false),
   remarks: z.string().trim().max(500).optional(),
 }).superRefine((value, ctx) => {
+  if (value.type === "advance" && !(value.paidAmount > 0)) {
+    ctx.addIssue({ code: "custom", path: ["paidAmount"], message: "Enter the advance amount received" });
+  }
   if (value.type === "monthly" && (value.month == null || value.year == null)) {
     ctx.addIssue({ code: "custom", path: ["month"], message: "Month and year are required for monthly payments" });
   }
@@ -107,6 +115,40 @@ function sumItems(items) {
 
 function recurringSchoolFee(structure) {
   return structure?.schoolFee || structure?.monthlyFee || 0;
+}
+
+// First billed month for a student's monthly school fee: the later of the fee structure's
+// billing start (or the month it was created) and the admission month.
+function billingStartOf(structure, student) {
+  const base = structure?.billingStart || structure?.createdAt;
+  let start = base ? { year: new Date(base).getFullYear(), month: new Date(base).getMonth() + 1 } : null;
+  if (student?.admissionDate) {
+    const admission = new Date(student.admissionDate);
+    const admitted = { year: admission.getFullYear(), month: admission.getMonth() + 1 };
+    if (!start || comparePeriod(admitted, start) > 0) start = admitted;
+  }
+  return start;
+}
+
+function comparePeriod(a, b) {
+  return (a.year - b.year) * 12 + (a.month - b.month);
+}
+
+function isBilledPeriod(start, year, month) {
+  return !start || comparePeriod({ year, month }, start) >= 0;
+}
+
+// Unused advance per student: cash saved as advance minus advance already applied to fees.
+async function advanceBalances(studentIds) {
+  const rows = await FeePayment.aggregate([
+    { $match: { student: { $in: studentIds } } },
+    { $group: {
+      _id: "$student",
+      added: { $sum: { $ifNull: ["$advanceAdded", 0] } },
+      used: { $sum: { $ifNull: ["$advanceUsed", 0] } },
+    } },
+  ]);
+  return new Map(rows.map((row) => [String(row._id), Math.max(0, roundMoney(row.added - row.used))]));
 }
 
 function newReceiptNo() {
@@ -185,7 +227,10 @@ r.get("/me", role("student"), async (req, res, next) => {
       FeePayment.countDocuments({ student: student._id }),
       Fee.find({ student: student._id }).sort({ dueDate: 1, createdAt: -1 }).lean(),
     ]);
-    const miscFees = await miscFeesWithBalance({ student: student._id });
+    const [miscFees, advanceByStudent] = await Promise.all([
+      miscFeesWithBalance({ student: student._id }),
+      advanceBalances([student._id]),
+    ]);
     const misc = miscSummary(miscFees);
     const oneTimePaid = paymentTotals.find((item) => item._id.type === "one-time")?.paidAmount || 0;
     const monthlyPayments = paymentTotals.filter((item) => item._id.type === "monthly");
@@ -196,15 +241,14 @@ r.get("/me", role("student"), async (req, res, next) => {
 
     const now = new Date();
     const academicYear = now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1;
-    const admissionDate = student.admissionDate || new Date(academicYear, 3, 1);
+    const billingStart = billingStartOf(structure, student);
     const oneTimeItems = structure ? obligationItems(structure) : [];
     const oneTimeTotal = sumItems(oneTimeItems);
     const monthlyFee = recurringSchoolFee(structure);
     const monthlyDues = Array.from({ length: 12 }, (_, index) => {
       const month = (index + 3) % 12 + 1;
       const year = month < 4 ? academicYear + 1 : academicYear;
-      if (year < admissionDate.getFullYear() ||
-          (year === admissionDate.getFullYear() && month < admissionDate.getMonth() + 1)) return null;
+      if (!isBilledPeriod(billingStart, year, month)) return null;
       const paidAmount = monthlyPaymentsByPeriod.get(`${year}-${month}`) || 0;
       const dueAmount = Math.max(0, monthlyFee - paidAmount);
       const isFuturePeriod = year > now.getFullYear() || (year === now.getFullYear() && month > now.getMonth() + 1);
@@ -233,6 +277,8 @@ r.get("/me", role("student"), async (req, res, next) => {
         monthlyFee,
       } : null,
       monthlyDues,
+      billingStart,
+      advanceBalance: advanceByStudent.get(String(student._id)) || 0,
       miscFees,
       miscSummary: misc,
       // Totals cover only months up to the current one. Upcoming months count
@@ -269,7 +315,7 @@ r.get("/parent", role("parent"), async (req, res, next) => {
     if (!children.length) return res.json({ academicYear, month: now.getMonth() + 1, year: now.getFullYear(), children: [] });
 
     const studentIds = children.map((student) => student._id);
-    const [structures, paymentTotals, miscFees, legacyFees] = await Promise.all([
+    const [structures, paymentTotals, miscFees, legacyFees, advanceByStudent] = await Promise.all([
       FeeStructure.find({ student: { $in: studentIds } }).lean(),
       FeePayment.aggregate([
         { $match: { student: { $in: studentIds } } },
@@ -290,6 +336,7 @@ r.get("/parent", role("parent"), async (req, res, next) => {
           { dueDate: { $lt: new Date(now.getFullYear(), now.getMonth() + 1, 1) } },
         ],
       }).sort({ dueDate: 1, createdAt: -1 }).lean(),
+      advanceBalances(studentIds),
     ]);
 
     const structureByStudent = new Map(structures.map((item) => [String(item.student), item]));
@@ -326,12 +373,11 @@ r.get("/parent", role("parent"), async (req, res, next) => {
         const oneTimeTotal = sumItems(structure ? obligationItems(structure) : []);
         const oneTimePaid = paidByStudentPeriod.get(`${student._id}:one-time::`) || 0;
         const monthlyFee = recurringSchoolFee(structure);
-        const admissionDate = student.admissionDate || new Date(academicYear, 3, 1);
+        const billingStart = billingStartOf(structure, student);
         const monthlyDues = Array.from({ length: 12 }, (_, index) => {
           const month = (index + 3) % 12 + 1;
           const year = month < 4 ? academicYear + 1 : academicYear;
-          if (year < admissionDate.getFullYear() ||
-              (year === admissionDate.getFullYear() && month < admissionDate.getMonth() + 1)) return null;
+          if (!isBilledPeriod(billingStart, year, month)) return null;
           const paidAmount = paidByStudentPeriod.get(`${student._id}:monthly:${year}:${month}`) || 0;
           return { month, year, paidAmount, dueAmount: Math.max(0, monthlyFee - paidAmount) };
         }).filter(Boolean);
@@ -351,6 +397,7 @@ r.get("/parent", role("parent"), async (req, res, next) => {
             dueAmount: currentMonthly?.dueAmount || 0,
           },
           dueTillCurrentMonth: roundMoney(dueTillCurrentMonth),
+          advanceBalance: advanceByStudent.get(String(student._id)) || 0,
           monthlyFee,
           legacyFees: legacyByStudent.get(String(student._id)) || [],
         };
@@ -393,7 +440,7 @@ r.get("/management/:studentId", role("admin"), async (req, res, next) => {
     const pagination = parsePagination(req, res);
     if (!pagination) return;
     if (!/^[a-f\d]{24}$/i.test(req.params.studentId)) return res.status(400).json({ error: "Invalid student id" });
-    const student = await Student.findById(req.params.studentId).select("admissionNo rollNo section class user")
+    const student = await Student.findById(req.params.studentId).select("admissionNo rollNo section class user admissionDate")
       .populate("user", "name").populate("class", "name section");
     if (!student) return res.status(404).json({ error: "Student not found" });
     const [structure, paymentTotals, payments, paymentCount] = await Promise.all([
@@ -411,11 +458,16 @@ r.get("/management/:studentId", role("admin"), async (req, res, next) => {
     ]);
     const items = structure ? obligationItems(structure) : [];
     const monthlyPayments = paymentTotals.filter((item) => item._id.type === "monthly");
-    const miscFees = await miscFeesWithBalance({ student: student._id });
+    const [miscFees, advanceByStudent] = await Promise.all([
+      miscFeesWithBalance({ student: student._id }),
+      advanceBalances([student._id]),
+    ]);
     setPaginationHeaders(res, { ...pagination, total: paymentCount });
     res.json({
       student,
       structure,
+      billingStart: structure ? billingStartOf(structure, student) : null,
+      advanceBalance: advanceByStudent.get(String(student._id)) || 0,
       items,
       oneTimeTotal: sumItems(items),
       miscFees,
@@ -449,9 +501,18 @@ r.put("/structure/:studentId", role("admin"), validate(structureSchema), async (
     if ([...monthlyPaidByPeriod.values()].some((paid) => monthlyFee < paid)) {
       return res.status(400).json({ error: "Monthly fee cannot be less than the amount already paid for a month" });
     }
+    const { billingStart, ...fees } = req.body;
+    const now = new Date();
+    const update = { $set: { ...fees, monthlyFee, student: req.params.studentId } };
+    if (billingStart) {
+      const [startYear, startMonth] = billingStart.split("-").map(Number);
+      update.$set.billingStart = new Date(startYear, startMonth - 1, 1);
+    } else {
+      update.$setOnInsert = { billingStart: new Date(now.getFullYear(), now.getMonth(), 1) };
+    }
     const structure = await FeeStructure.findOneAndUpdate(
       { student: req.params.studentId },
-      { $set: { ...req.body, monthlyFee, student: req.params.studentId } },
+      update,
       { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
     );
     res.json(structure);
@@ -460,12 +521,31 @@ r.put("/structure/:studentId", role("admin"), validate(structureSchema), async (
 
 r.post("/payments", role("admin"), validate(paymentSchema), async (req, res, next) => {
   try {
-    const { student: studentId, type, month, year, paidAmount, remarks } = req.body;
+    const { student: studentId, type, month, year, remarks, useAdvance } = req.body;
+    const cashReceived = roundMoney(req.body.paidAmount);
     const [student, structure] = await Promise.all([
-      Student.findById(studentId),
+      Student.findById(studentId).select("admissionDate"),
       FeeStructure.findOne({ student: studentId }),
     ]);
     if (!student) return res.status(404).json({ error: "Student not found" });
+
+    // Money paid ahead with nothing specific due: keep it all as advance.
+    if (type === "advance") {
+      const payment = await FeePayment.create({
+        student: studentId,
+        type,
+        totalFee: 0,
+        paidAmount: 0,
+        dueAmount: 0,
+        advanceAdded: cashReceived,
+        items: [{ name: "Advance deposit", amount: cashReceived }],
+        receiptNo: newReceiptNo(),
+        receivedBy: req.user.id,
+        remarks,
+      });
+      const balances = await advanceBalances([student._id]);
+      return res.status(201).json({ ...payment.toObject(), advanceBalance: balances.get(String(student._id)) || 0 });
+    }
 
     let items;
     let totalFee;
@@ -477,6 +557,12 @@ r.post("/payments", role("admin"), validate(paymentSchema), async (req, res, nex
       totalFee = miscFee.amount;
     } else {
       if (!structure) return res.status(400).json({ error: "Save a fee structure for this student first" });
+      if (type === "monthly") {
+        const start = billingStartOf(structure, student);
+        if (!isBilledPeriod(start, year, month)) {
+          return res.status(400).json({ error: `Monthly fees for this student start from ${monthNames[start.month - 1]} ${start.year}. Change "Monthly fee charged from" in the fee structure to bill earlier months.` });
+        }
+      }
       items = type === "one-time"
         ? obligationItems(structure)
         : [{ name: `School Fee - ${monthNames[month - 1]} ${year}`, amount: recurringSchoolFee(structure) }];
@@ -487,12 +573,23 @@ r.post("/payments", role("admin"), validate(paymentSchema), async (req, res, nex
     const paymentFilter = { student: studentId, type };
     if (type === "monthly") Object.assign(paymentFilter, { month, year });
     if (type === "misc") paymentFilter.miscFee = miscFee._id;
-    const existingPayments = await FeePayment.find(paymentFilter).select("paidAmount");
+    const [existingPayments, balances] = await Promise.all([
+      FeePayment.find(paymentFilter).select("paidAmount"),
+      advanceBalances([student._id]),
+    ]);
     const totalPaid = existingPayments.reduce((total, payment) => total + payment.paidAmount, 0);
     const dueAmount = Math.max(0, roundMoney(totalFee - totalPaid));
-    if (paidAmount > dueAmount) {
-      return res.status(400).json({ error: `Payment exceeds the remaining Baalance of ₹${dueAmount}` });
+    if (dueAmount === 0) {
+      return res.status(400).json({ error: "Nothing is due for this fee. To keep money for later, record it as an advance deposit." });
     }
+
+    // Settle from the advance balance first (when asked), then from cash; extra cash becomes advance.
+    const advanceAvailable = balances.get(String(student._id)) || 0;
+    const advanceUsed = useAdvance ? Math.min(advanceAvailable, dueAmount) : 0;
+    const cashApplied = Math.min(cashReceived, roundMoney(dueAmount - advanceUsed));
+    const advanceAdded = roundMoney(cashReceived - cashApplied);
+    const credited = roundMoney(advanceUsed + cashApplied);
+    if (credited <= 0) return res.status(400).json({ error: "Enter the amount received" });
 
     const payment = await FeePayment.create({
       student: studentId,
@@ -500,14 +597,19 @@ r.post("/payments", role("admin"), validate(paymentSchema), async (req, res, nex
       ...(type === "monthly" && { month, year }),
       ...(miscFee && { miscFee: miscFee._id }),
       totalFee,
-      paidAmount,
-      dueAmount: roundMoney(dueAmount - paidAmount),
+      paidAmount: credited,
+      dueAmount: roundMoney(dueAmount - credited),
+      advanceUsed,
+      advanceAdded,
       items,
       receiptNo: newReceiptNo(),
       receivedBy: req.user.id,
       remarks,
     });
-    res.status(201).json(payment);
+    res.status(201).json({
+      ...payment.toObject(),
+      advanceBalance: roundMoney(advanceAvailable - advanceUsed + advanceAdded),
+    });
   } catch (e) { next(e); }
 });
 
@@ -605,14 +707,17 @@ r.get("/report", role("admin"), reportRateLimit, async (req, res, next) => {
         })
         : allAcademicMonths;
     const students = await Student.find()
-      .select("admissionNo rollNo class user")
+      .select("admissionNo rollNo class user admissionDate")
       .populate("user", "name")
       .populate("class", "name section")
       .lean();
     const structures = await FeeStructure.find().lean();
     const structureMap = new Map(structures.map((item) => [String(item.student), item]));
     const studentIds = students.map((student) => student._id);
-    const payments = await FeePayment.find({ student: { $in: studentIds }, type: { $ne: "misc" } }).lean();
+    const [payments, advanceByStudent] = await Promise.all([
+      FeePayment.find({ student: { $in: studentIds }, type: { $in: ["one-time", "monthly"] } }).lean(),
+      advanceBalances(studentIds),
+    ]);
     const sessionStart = new Date(academicYear, 3, 1);
     const sessionEnd = new Date(academicYear + 1, 3, 1);
     const miscFilter = {
@@ -676,8 +781,10 @@ r.get("/report", role("admin"), reportRateLimit, async (req, res, next) => {
 
       const monthlyFee = recurringSchoolFee(structure);
       if (!monthlyFee) continue;
+      const billingStart = billingStartOf(structure, student);
       for (const month of monthNumbers) {
         const year = month < 4 ? academicYear + 1 : academicYear;
+        if (!isBilledPeriod(billingStart, year, month)) continue;
         const monthly = paymentStats.get(`${student._id}:monthly:${month}:${year}`);
         const totalPaid = monthly?.paidAmount || 0;
         rows.push({
@@ -698,9 +805,14 @@ r.get("/report", role("admin"), reportRateLimit, async (req, res, next) => {
       [row.student.user?.name, row.student.admissionNo, row.student.rollNo, row.student.class?.name]
         .some((value) => value?.toLowerCase().includes(query))
     ) : rows;
+    for (const row of filteredRows) row.advanceBalance = advanceByStudent.get(String(row.student._id)) || 0;
+    // Advance is held per student, so count each student once however many rows they have.
+    const advanceStudents = new Set(filteredRows.map((row) => String(row.student._id)));
+    const advanceTotal = roundMoney([...advanceStudents].reduce((total, id) => total + (advanceByStudent.get(id) || 0), 0));
     setPaginationHeaders(res, { ...pagination, total: filteredRows.length });
     res.json({
       rows: filteredRows.slice(pagination.skip, pagination.skip + pagination.limit),
+      advanceTotal,
       totals: filteredRows.reduce((totals, row) => ({
         totalFee: totals.totalFee + row.totalFee,
         paidAmount: totals.paidAmount + row.paidAmount,

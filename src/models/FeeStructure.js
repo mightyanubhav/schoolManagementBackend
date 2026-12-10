@@ -20,6 +20,10 @@ const feeStructureSchema = new mongoose.Schema(
     dressFee: { type: Number, default: 0, min: 0, max: 1_000_000_000 },
     previousDues: { type: Number, default: 0, min: 0, max: 1_000_000_000 },
     monthlyFee: { type: Number, default: 0, min: 0, max: 1_000_000_000 },
+    // First month the monthly school fee is charged in this app (stored as the 1st of that month).
+    // Months before it are not billed: arrears from before the app was used go in "previousDues".
+    // When missing, the month the structure was created is used.
+    billingStart: Date,
   },
   { timestamps: true }
 );
